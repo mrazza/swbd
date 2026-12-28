@@ -24,10 +24,14 @@
   </ItemGroup>
 
   <Target Name="StagePluginsAfterBuild" AfterTargets="Build">
-    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj" Targets="GetTargetPath">
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj"
+             Targets="GetTargetPath"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed;PublishReadyToRun">
       <Output TaskParameter="TargetOutputs" ItemName="_Ts6BuildTarget" />
     </MSBuild>
-    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj" Targets="GetTargetPath">
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj"
+             Targets="GetTargetPath"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed;PublishReadyToRun">
       <Output TaskParameter="TargetOutputs" ItemName="_ExecBuildTarget" />
     </MSBuild>
     <PropertyGroup>
@@ -43,10 +47,14 @@
   </Target>
 
   <Target Name="StagePluginsAfterPublish" AfterTargets="Publish">
-    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj" Targets="GetTargetPath">
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj"
+             Targets="GetTargetPath"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed;PublishReadyToRun">
       <Output TaskParameter="TargetOutputs" ItemName="_Ts6PublishTarget" />
     </MSBuild>
-    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj" Targets="GetTargetPath">
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj"
+             Targets="GetTargetPath"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed;PublishReadyToRun">
       <Output TaskParameter="TargetOutputs" ItemName="_ExecPublishTarget" />
     </MSBuild>
     <PropertyGroup>
