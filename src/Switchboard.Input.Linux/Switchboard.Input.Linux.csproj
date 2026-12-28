@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Switchboard.Input.Linux</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Switchboard.Abstractions\Switchboard.Abstractions.csproj" />
+    <InternalsVisibleTo Include="Switchboard.Tests" />
+  </ItemGroup>
+</Project>

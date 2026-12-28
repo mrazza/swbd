@@ -1,0 +1,63 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>swbd</AssemblyName>
+    <RootNamespace>Switchboard.Daemon</RootNamespace>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Switchboard.Abstractions\Switchboard.Abstractions.csproj" />
+    <ProjectReference Include="..\Switchboard.Core\Switchboard.Core.csproj" />
+    <ProjectReference Include="..\Switchboard.Input.Linux\Switchboard.Input.Linux.csproj" />
+    <ProjectReference Include="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj" ReferenceOutputAssembly="false" Private="false" />
+    <ProjectReference Include="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj" ReferenceOutputAssembly="false" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.1" />
+    <PackageReference Include="System.CommandLine" Version="3.0.1" />
+    <InternalsVisibleTo Include="Switchboard.Tests" />
+  </ItemGroup>
+
+  <Target Name="StagePluginsAfterBuild" AfterTargets="Build">
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj" Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_Ts6BuildTarget" />
+    </MSBuild>
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj" Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_ExecBuildTarget" />
+    </MSBuild>
+    <PropertyGroup>
+      <_Ts6BuildDir>%(_Ts6BuildTarget.RootDir)%(_Ts6BuildTarget.Directory)</_Ts6BuildDir>
+      <_ExecBuildDir>%(_ExecBuildTarget.RootDir)%(_ExecBuildTarget.Directory)</_ExecBuildDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_Ts6BuildFiles Include="$(_Ts6BuildDir)*.dll;$(_Ts6BuildDir)*.deps.json" Exclude="$(_Ts6BuildDir)Switchboard.Abstractions.*;$(_Ts6BuildDir)Microsoft.Extensions.Logging.Abstractions.*" />
+      <_ExecBuildFiles Include="$(_ExecBuildDir)*.dll;$(_ExecBuildDir)*.deps.json" Exclude="$(_ExecBuildDir)Switchboard.Abstractions.*;$(_ExecBuildDir)Microsoft.Extensions.Logging.Abstractions.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_Ts6BuildFiles)" DestinationFolder="$(TargetDir)plugins/ts6" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_ExecBuildFiles)" DestinationFolder="$(TargetDir)plugins/exec" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="StagePluginsAfterPublish" AfterTargets="Publish">
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj" Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_Ts6PublishTarget" />
+    </MSBuild>
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj" Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_ExecPublishTarget" />
+    </MSBuild>
+    <PropertyGroup>
+      <_Ts6PublishDir>%(_Ts6PublishTarget.RootDir)%(_Ts6PublishTarget.Directory)</_Ts6PublishDir>
+      <_ExecPublishDir>%(_ExecPublishTarget.RootDir)%(_ExecPublishTarget.Directory)</_ExecPublishDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_Ts6PublishFiles Include="$(_Ts6PublishDir)*.dll;$(_Ts6PublishDir)*.deps.json" Exclude="$(_Ts6PublishDir)Switchboard.Abstractions.*;$(_Ts6PublishDir)Microsoft.Extensions.Logging.Abstractions.*" />
+      <_ExecPublishFiles Include="$(_ExecPublishDir)*.dll;$(_ExecPublishDir)*.deps.json" Exclude="$(_ExecPublishDir)Switchboard.Abstractions.*;$(_ExecPublishDir)Microsoft.Extensions.Logging.Abstractions.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_Ts6PublishFiles)" DestinationFolder="$(PublishDir)plugins/ts6" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_ExecPublishFiles)" DestinationFolder="$(PublishDir)plugins/exec" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

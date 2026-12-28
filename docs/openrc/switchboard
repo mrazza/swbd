@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+
+name="switchboard"
+description="Switchboard global hotkey daemon"
+
+command="/usr/local/bin/swbd"
+command_args="run"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+
+# For system-wide OpenRC services, set command_user and pass --config /path/to/config.json
+# in /etc/conf.d/switchboard if you do not want root's XDG config directory.
+extra_started_commands="reload"
+
+depend() {
+	need localmount
+	after udev
+}
+
+reload() {
+	ebegin "Reloading ${name} configuration"
+	start-stop-daemon --signal HUP --pidfile "${pidfile}"
+	eend $?
+}

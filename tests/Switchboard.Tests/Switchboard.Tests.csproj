@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Switchboard.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Switchboard.Abstractions\Switchboard.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\Switchboard.Core\Switchboard.Core.csproj" />
+    <ProjectReference Include="..\..\src\Switchboard.Input.Linux\Switchboard.Input.Linux.csproj" />
+    <ProjectReference Include="..\..\src\Switchboard.Daemon\Switchboard.Daemon.csproj" />
+    <ProjectReference Include="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj" />
+    <ProjectReference Include="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj" />
+  </ItemGroup>
+
+  <Target Name="StagePluginsAfterBuild" AfterTargets="Build">
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Ts6\Switchboard.Plugins.Ts6.csproj"
+             Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_Ts6BuildTarget" />
+    </MSBuild>
+    <MSBuild Projects="..\..\plugins\Switchboard.Plugins.Exec\Switchboard.Plugins.Exec.csproj"
+             Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="_ExecBuildTarget" />
+    </MSBuild>
+    <PropertyGroup>
+      <_Ts6BuildDir>%(_Ts6BuildTarget.RootDir)%(_Ts6BuildTarget.Directory)</_Ts6BuildDir>
+      <_ExecBuildDir>%(_ExecBuildTarget.RootDir)%(_ExecBuildTarget.Directory)</_ExecBuildDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_Ts6BuildFiles Include="$(_Ts6BuildDir)*.dll;$(_Ts6BuildDir)*.deps.json"
+                      Exclude="$(_Ts6BuildDir)Switchboard.Abstractions.*;$(_Ts6BuildDir)Microsoft.Extensions.Logging.Abstractions.*" />
+      <_ExecBuildFiles Include="$(_ExecBuildDir)*.dll;$(_ExecBuildDir)*.deps.json"
+                       Exclude="$(_ExecBuildDir)Switchboard.Abstractions.*;$(_ExecBuildDir)Microsoft.Extensions.Logging.Abstractions.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_Ts6BuildFiles)"
+          DestinationFolder="$(TargetDir)plugins/ts6"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_ExecBuildFiles)"
+          DestinationFolder="$(TargetDir)plugins/exec"
+          SkipUnchangedFiles="true" />
+  </Target>
+</Project>

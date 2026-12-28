@@ -1,0 +1,67 @@
+{
+  // Optional extra directories to scan for plugin subdirectories.
+  // Built-in search order: <appDir>/plugins, $XDG_DATA_HOME/switchboard/plugins, then entries below.
+  "pluginDirectories": [],
+
+  // Per-plugin configuration, keyed by plugin ID.
+  "plugins": {
+    "ts6": {
+      "host": "127.0.0.1",
+      "port": 5899,
+      "appIdentifier": "dev.switchboard.ts6",
+      "appName": "Switchboard TS6 Plugin",
+      "appVersion": "1.0.0",
+      "appDescription": "TeamSpeak 6 Remote Apps plugin for Switchboard",
+      "reconnectInitialDelayMs": 1000,
+      "reconnectMaxDelayMs": 10000,
+    },
+    "exec": {
+      "defaultShell": "/bin/sh",
+    },
+  },
+
+  // Global hotkey bindings.
+  "bindings": [
+    {
+      // Push-to-Talk on Mouse4 (BTN_SIDE), held while button is down, swallowed from apps.
+      "id": "ts6-push-to-talk",
+      "hotkey": "Mouse4",
+      "trigger": "hold",
+      "swallow": true,
+      "device": null,
+      "plugin": "ts6",
+      "action": "button",
+      "params": {
+        "button": "ptt",
+      },
+    },
+    {
+      // Mute toggle using a short virtual button tap on Ctrl+Shift+M.
+      "id": "ts6-mute-toggle",
+      "hotkey": "Ctrl+Shift+M",
+      "trigger": "press",
+      "swallow": false,
+      "plugin": "ts6",
+      "action": "tap",
+      "params": {
+        "button": "mute",
+        "durationMs": 50,
+      },
+    },
+    {
+      // Example external command execution without shell interpolation.
+      "id": "notify-example",
+      "hotkey": "Ctrl+Alt+F12",
+      "trigger": "press",
+      "plugin": "exec",
+      "action": "run",
+      "params": {
+        "command": "notify-send",
+        "args": [
+          "Switchboard",
+          "Hotkey triggered!",
+        ],
+      },
+    },
+  ],
+}

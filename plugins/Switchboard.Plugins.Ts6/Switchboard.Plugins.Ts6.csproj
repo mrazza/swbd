@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Switchboard.Plugins.Ts6</RootNamespace>
+    <AssemblyTitle>Switchboard TS6 Plugin</AssemblyTitle>
+    <Description>TeamSpeak 6 Remote Apps plugin for Switchboard</Description>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Switchboard.Abstractions\Switchboard.Abstractions.csproj">
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </ProjectReference>
+  </ItemGroup>
+</Project>
