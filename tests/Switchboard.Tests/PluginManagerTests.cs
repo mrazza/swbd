@@ -17,7 +17,7 @@ public sealed class PluginManagerTests {
 
     var config = new SwitchboardConfig {
       Plugins = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase) {
-        ["ts6"] = JsonDocument.Parse("""{ "port": 59999 }""").RootElement,
+        ["ts6"] = JsonElement.Parse("""{ "port": 59999 }"""),
       },
       Bindings = [
         new BindingConfig {

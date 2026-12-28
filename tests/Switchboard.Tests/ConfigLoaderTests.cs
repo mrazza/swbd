@@ -123,7 +123,7 @@ public sealed class ConfigLoaderTests {
   public void ValidateDetectsDuplicateIdsBadHotkeyUnknownTriggerAndMissingPlugin() {
     var config = new SwitchboardConfig {
       Plugins = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase) {
-        ["uninstalled"] = JsonDocument.Parse("{}").RootElement,
+        ["uninstalled"] = JsonElement.Parse("{}"),
       },
       Bindings = [
         new BindingConfig {
