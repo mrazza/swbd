@@ -12,7 +12,7 @@ namespace Switchboard.Plugins.Exec;
 /// </summary>
 public sealed class ExecPlugin : IHotkeyPlugin {
   private static readonly Version _version =
-      typeof(ExecPlugin).Assembly.GetName().Version ?? new Version(1, 0, 0);
+      typeof(ExecPlugin).Assembly.GetName().Version ?? new Version(0, 1, 0);
 
   /// <inheritdoc />
   public string Id => "exec";

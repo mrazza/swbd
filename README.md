@@ -12,11 +12,49 @@ Switchboard (`swbd`) is a lightweight, low-overhead, plugin-driven global hotkey
 ## Requirements
 
 - Linux kernel with `evdev` (`/dev/input/event*`) and, optionally for key swallowing, `uinput` (`/dev/uinput`).
-- `.NET 10` SDK (for building from source) or `.NET 10` runtime (for framework-dependent builds).
+- `.NET 10` SDK (only needed when building from source; GitHub Release archives ship self-contained binaries).
 
 ---
 
-## Build and Install
+## Installation
+
+### Prebuilt Linux Binaries (GitHub Releases)
+
+Self-contained tarballs for `linux-x64` and `linux-arm64` (including the bundled `ts6` and `exec` plugins) are published on the [GitHub Releases](https://github.com/mrazza/swbd/releases) page:
+
+```bash
+tar -xzf swbd-v0.1.0-linux-x64.tar.gz
+cd swbd-v0.1.0-linux-x64
+./swbd --version
+```
+
+### Gentoo Linux (`razza-overlay`)
+
+Switchboard is packaged as `app-misc/swbd` in the [`razza`](https://github.com/mrazza/razza-overlay) Portage overlay.
+
+Enable and sync the overlay:
+
+```bash
+sudo eselect repository add razza git https://github.com/mrazza/razza-overlay.git
+sudo emaint sync -r razza
+```
+
+Install the latest versioned release:
+
+```bash
+sudo emerge -av app-misc/swbd
+```
+
+To track the live `main` branch instead (`app-misc/swbd-9999`), unmask the live keyword first:
+
+```bash
+echo "=app-misc/swbd-9999 **" | sudo tee -a /etc/portage/package.accept_keywords/swbd
+sudo emerge -av =app-misc/swbd-9999
+```
+
+The ebuild installs `/usr/bin/swbd` and places the example config, udev rule, and systemd/OpenRC service templates under `/usr/share/doc/swbd-<version>/`.
+
+### Build from Source
 
 Build and run the test suite from the repository root:
 
@@ -42,7 +80,7 @@ sudo dotnet publish src/Switchboard.Daemon/Switchboard.Daemon.csproj \
 sudo ln -sf /usr/local/lib/switchboard/swbd /usr/local/bin/swbd
 ```
 
-Verify the binary:
+Verify the installation:
 
 ```bash
 swbd --version
@@ -162,7 +200,7 @@ Hotkeys are `+`-separated, case-insensitive expressions with zero or more modifi
 ### Built-in `ts6` Plugin
 
 - **Plugin ID**: `"ts6"`
-- **Config options**: `host` (`"127.0.0.1"`), `port` (`5899`), `appIdentifier` (`"dev.switchboard.ts6"`), `appName` (`"Switchboard TS6 Plugin"`), `appVersion` (`"1.0.0"`), `appDescription`, `reconnectInitialDelayMs` (`1000`), `reconnectMaxDelayMs` (`10000`).
+- **Config options**: `host` (`"127.0.0.1"`), `port` (`5899`), `appIdentifier` (`"dev.switchboard.ts6"`), `appName` (`"Switchboard TS6 Plugin"`), `appVersion` (`"0.1.0"`), `appDescription`, `reconnectInitialDelayMs` (`1000`), `reconnectMaxDelayMs` (`10000`).
 - **Actions**:
   - `"button"`: Sends `buttonPress` (`state: true` on press, `state: false` on release). Params: `button` (required string), optional `tap` (`false`), optional `durationMs` (`50`).
   - `"tap"`: Sends `state: true`, waits `durationMs` (default `50`), and sends `state: false` asynchronously. Params: `button` (required string), optional `durationMs` (`50`).
@@ -228,7 +266,7 @@ Switchboard loads and validates the new configuration **before** tearing down th
 
      public string Id => "hello";
      public string Name => "Hello Plugin";
-     public Version Version => new(1, 0, 0);
+     public Version Version => new(0, 1, 0);
 
      public Task InitializeAsync(
          PluginContext context,

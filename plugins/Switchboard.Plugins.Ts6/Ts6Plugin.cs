@@ -10,7 +10,7 @@ namespace Switchboard.Plugins.Ts6;
 /// </summary>
 public sealed class Ts6Plugin : IHotkeyPlugin {
   private static readonly Version _version =
-      typeof(Ts6Plugin).Assembly.GetName().Version ?? new Version(1, 0, 0);
+      typeof(Ts6Plugin).Assembly.GetName().Version ?? new Version(0, 1, 0);
 
   private readonly Lock _stateLock = new();
   private readonly HashSet<string> _pressedButtons = new(StringComparer.Ordinal);

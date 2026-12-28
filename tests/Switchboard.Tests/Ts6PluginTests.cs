@@ -516,7 +516,7 @@ public sealed class Ts6PluginTests {
     var defaults = Ts6Config.Parse(null);
 
     Assert.Equal("Switchboard TS6 Plugin", defaults.AppName);
-    Assert.Equal("1.0.0", defaults.AppVersion);
+    Assert.Equal("0.1.0", defaults.AppVersion);
     Assert.Equal("TeamSpeak 6 Remote Apps plugin for Switchboard", defaults.AppDescription);
 
     using var doc = JsonDocument.Parse("""

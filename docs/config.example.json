@@ -10,7 +10,7 @@
       "port": 5899,
       "appIdentifier": "dev.switchboard.ts6",
       "appName": "Switchboard TS6 Plugin",
-      "appVersion": "1.0.0",
+      "appVersion": "0.1.0",
       "appDescription": "TeamSpeak 6 Remote Apps plugin for Switchboard",
       "reconnectInitialDelayMs": 1000,
       "reconnectMaxDelayMs": 10000,
