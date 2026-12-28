@@ -300,6 +300,42 @@ Switchboard loads and validates the new configuration **before** tearing down th
 
 ## Service Installation
 
+### OpenRC (User Service + Sway `exec` — Recommended)
+
+Running Switchboard as an OpenRC user service supervised by `supervise-daemon` gives you automatic crash restarts, single-instance protection, persistent logging (`~/.local/state/switchboard/swbd.log`), and native `SIGHUP` reloads—while launching it from Sway ensures seat `uaccess` ACLs and Wayland/D-Bus session environment variables (for `exec` plugin commands) are already active.
+
+1. Install [`docs/openrc/user/switchboard`](docs/openrc/user/switchboard) (adjust `command=` if `swbd` is not at `/usr/bin/swbd`):
+
+   ```bash
+   # Per-user installation:
+   install -Dm755 docs/openrc/user/switchboard ~/.config/rc/init.d/switchboard
+
+   # Or system-wide for all users (e.g., alongside a Portage package):
+   sudo install -Dm755 docs/openrc/user/switchboard /etc/user/init.d/switchboard
+   ```
+
+2. Allow desktop session environment variables to pass through OpenRC by adding to `~/.config/rc/rc.conf`:
+
+   ```sh
+   rc_env_allow="WAYLAND_DISPLAY SWAYSOCK DBUS_SESSION_BUS_ADDRESS"
+   ```
+
+3. Start the user service when Sway launches by adding to `~/.config/sway/config`:
+
+   ```sway
+   exec rc-service --user switchboard start
+   ```
+
+   *(If you don't need Wayland/Sway environment variables—for example, `ts6`-only bindings—you can instead enable it on login with `rc-update --user add switchboard default`.)*
+
+Manage and reload the service at any time with:
+
+```bash
+rc-service --user switchboard status
+rc-service --user switchboard reload
+rc-service --user switchboard restart
+```
+
 ### systemd (User Service)
 
 Provided in [`docs/systemd/switchboard.service`](docs/systemd/switchboard.service):
@@ -316,9 +352,9 @@ Reload configuration at any time with:
 systemctl --user reload switchboard.service
 ```
 
-### OpenRC
+### OpenRC (System Service)
 
-Provided in [`docs/openrc/switchboard`](docs/openrc/switchboard):
+Provided in [`docs/openrc/switchboard`](docs/openrc/switchboard) for system-wide boot startup (runs outside your graphical/seat session; prefer the OpenRC user service above for desktop use):
 
 ```bash
 sudo install -Dm755 docs/openrc/switchboard /etc/init.d/switchboard
