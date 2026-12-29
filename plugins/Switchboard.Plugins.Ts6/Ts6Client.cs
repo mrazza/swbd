@@ -24,7 +24,7 @@ public sealed class Ts6Client : ITs6Client {
   private readonly Ts6Config _config;
   private readonly string _authFilePath;
   private readonly ILogger _logger;
-  private readonly ITs6WebSocketFactory _webSocketFactory;
+  private readonly Func<Uri, CancellationToken, Task<WebSocket>> _connectWebSocketAsync;
   private readonly TimeProvider _timeProvider;
   private readonly SemaphoreSlim _sendLock = new(1, 1);
   private readonly CancellationTokenSource _cts = new();
@@ -34,7 +34,7 @@ public sealed class Ts6Client : ITs6Client {
   /// <summary>Gets whether the client is currently connected and authenticated with TS6.</summary>
   public bool IsAuthenticated => _authenticated;
 
-  private ITs6WebSocket? _socket;
+  private WebSocket? _socket;
   private Task? _loopTask;
   private string _apiKey = string.Empty;
   private volatile bool _authenticated;
@@ -50,7 +50,7 @@ public sealed class Ts6Client : ITs6Client {
           config,
           stateDirectory,
           logger,
-          ClientWebSocketFactory.Instance,
+          ConnectWebSocketAsync,
           TimeProvider.System) {
   }
 
@@ -58,12 +58,12 @@ public sealed class Ts6Client : ITs6Client {
       Ts6Config config,
       string stateDirectory,
       ILogger logger,
-      ITs6WebSocketFactory webSocketFactory,
+      Func<Uri, CancellationToken, Task<WebSocket>> connectWebSocketAsync,
       TimeProvider timeProvider) {
     _config = config;
     _authFilePath = Path.Combine(stateDirectory, "auth.json");
     _logger = logger;
-    _webSocketFactory = webSocketFactory;
+    _connectWebSocketAsync = connectWebSocketAsync;
     _timeProvider = timeProvider;
     _apiKey = LoadApiKey();
   }
@@ -93,7 +93,7 @@ public sealed class Ts6Client : ITs6Client {
         return;
       }
 
-      ITs6WebSocket? socket = Volatile.Read(ref _socket);
+      WebSocket? socket = Volatile.Read(ref _socket);
       if (socket is null || socket.State != WebSocketState.Open || !_authenticated) {
         return;
       }
@@ -130,7 +130,7 @@ public sealed class Ts6Client : ITs6Client {
         }
 
         await socket.SendAsync(
-            payloadBytes,
+            payloadBytes.AsMemory(),
             WebSocketMessageType.Text,
             endOfMessage: true,
             linkedCts.Token).ConfigureAwait(false);
@@ -162,7 +162,7 @@ public sealed class Ts6Client : ITs6Client {
     _authenticated = false;
     await _cts.CancelAsync().ConfigureAwait(false);
 
-    ITs6WebSocket? socket = Interlocked.Exchange(ref _socket, null);
+    WebSocket? socket = Interlocked.Exchange(ref _socket, null);
     if (socket is not null) {
       try {
         if (socket.State == WebSocketState.Open) {
@@ -263,21 +263,10 @@ public sealed class Ts6Client : ITs6Client {
 
     while (!cancellationToken.IsCancellationRequested) {
       bool retryImmediately = false;
-      ITs6WebSocket? ws = null;
 
       try {
-        ws = _webSocketFactory.Create();
-        Log.ConnectingToTs6(_logger, uri);
-        await ws.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
-
-        Volatile.Write(ref _socket, ws);
-        string currentApiKey = Volatile.Read(ref _apiKey);
-        bool usedCachedKey = !string.IsNullOrEmpty(currentApiKey);
-
-        await SendAuthAsync(ws, currentApiKey, cancellationToken).ConfigureAwait(false);
-
         (bool wasAuthenticated, bool clearedStaleKey) =
-            await ReceiveLoopAsync(ws, usedCachedKey, cancellationToken).ConfigureAwait(false);
+            await ConnectAndRunSessionAsync(uri, cancellationToken).ConfigureAwait(false);
 
         if (wasAuthenticated) {
           delayMs = _config.ReconnectInitialDelayMs;
@@ -294,10 +283,6 @@ public sealed class Ts6Client : ITs6Client {
         Log.WebSocketConnectionError(_logger, ex.Message);
       } catch (Exception ex) {
         Log.UnexpectedClientLoopError(_logger, ex);
-      } finally {
-        _authenticated = false;
-        Interlocked.CompareExchange(ref _socket, null, ws);
-        ws?.Dispose();
       }
 
       if (cancellationToken.IsCancellationRequested) {
@@ -320,8 +305,30 @@ public sealed class Ts6Client : ITs6Client {
     }
   }
 
+  private async Task<(bool WasAuthenticated, bool ClearedStaleKey)> ConnectAndRunSessionAsync(
+      Uri uri,
+      CancellationToken cancellationToken) {
+    Log.ConnectingToTs6(_logger, uri);
+    using WebSocket socket =
+        await _connectWebSocketAsync(uri, cancellationToken).ConfigureAwait(false);
+
+    Volatile.Write(ref _socket, socket);
+    try {
+      string currentApiKey = Volatile.Read(ref _apiKey);
+      bool usedCachedKey = !string.IsNullOrEmpty(currentApiKey);
+
+      await SendAuthAsync(socket, currentApiKey, cancellationToken).ConfigureAwait(false);
+
+      return await ReceiveLoopAsync(socket, usedCachedKey, cancellationToken)
+          .ConfigureAwait(false);
+    } finally {
+      _authenticated = false;
+      Interlocked.CompareExchange(ref _socket, null, socket);
+    }
+  }
+
   private async Task SendAuthAsync(
-      ITs6WebSocket ws,
+      WebSocket ws,
       string apiKey,
       CancellationToken cancellationToken) {
     var authRequest = new Ts6Request<AuthRequestPayload> {
@@ -344,7 +351,7 @@ public sealed class Ts6Client : ITs6Client {
       await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
       lockAcquired = true;
       await ws.SendAsync(
-          bytes,
+          bytes.AsMemory(),
           WebSocketMessageType.Text,
           endOfMessage: true,
           cancellationToken).ConfigureAwait(false);
@@ -356,7 +363,7 @@ public sealed class Ts6Client : ITs6Client {
   }
 
   private async Task<(bool WasAuthenticated, bool ClearedStaleKey)> ReceiveLoopAsync(
-      ITs6WebSocket ws,
+      WebSocket ws,
       bool usedCachedKey,
       CancellationToken cancellationToken) {
     byte[] buffer = new byte[4096];
@@ -365,7 +372,9 @@ public sealed class Ts6Client : ITs6Client {
 
     while (!cancellationToken.IsCancellationRequested && ws.State == WebSocketState.Open) {
       WebSocketReceiveResult result =
-          await ws.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
+          await ws.ReceiveAsync(
+              new ArraySegment<byte>(buffer),
+              cancellationToken).ConfigureAwait(false);
 
       if (result.MessageType == WebSocketMessageType.Close) {
         if (ws.State == WebSocketState.CloseReceived) {
@@ -459,6 +468,19 @@ public sealed class Ts6Client : ITs6Client {
     } catch (JsonException ex) {
       Log.IgnoredInvalidJson(_logger, ex.Message);
       return (false, false, false);
+    }
+  }
+
+  private static async Task<WebSocket> ConnectWebSocketAsync(
+      Uri uri,
+      CancellationToken cancellationToken) {
+    var socket = new ClientWebSocket();
+    try {
+      await socket.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
+      return socket;
+    } catch {
+      socket.Dispose();
+      throw;
     }
   }
 }

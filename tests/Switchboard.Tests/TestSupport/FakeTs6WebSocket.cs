@@ -1,24 +1,28 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
-using Switchboard.Plugins.Ts6;
 
 namespace Switchboard.Tests;
 
-internal sealed class FakeTs6WebSocket : ITs6WebSocket {
+internal sealed class FakeTs6WebSocket : WebSocket {
   private sealed record ReceiveStep(
       byte[]? Data,
       WebSocketMessageType MessageType,
       bool EndOfMessage,
-      WebSocketState? NextState,
-      Exception? Exception);
+      WebSocketState? NextState);
 
   private readonly ConcurrentQueue<ReceiveStep> _receiveQueue = new();
   private readonly SemaphoreSlim _receiveAvailable = new(0);
   private readonly ConcurrentQueue<string> _sentMessages = new();
   private readonly SemaphoreSlim _sentSignal = new(0);
 
-  public WebSocketState State { get; set; } = WebSocketState.None;
+  public override WebSocketCloseStatus? CloseStatus => null;
+
+  public override string? CloseStatusDescription => null;
+
+  public override string? SubProtocol => null;
+
+  public override WebSocketState State => _state;
 
   public int CloseCount { get; private set; }
 
@@ -28,8 +32,6 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
 
   public IReadOnlyList<string> SentMessages => [.. _sentMessages];
 
-  public Func<Uri, CancellationToken, Task>? OnConnect { get; set; }
-
   public Func<ReadOnlyMemory<byte>, WebSocketMessageType, bool, CancellationToken, ValueTask>?
       OnSend { get; set; }
 
@@ -38,13 +40,16 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
 
   public Func<WebSocketCloseStatus, string?, CancellationToken, Task>? OnClose { get; set; }
 
+  private WebSocketState _state = WebSocketState.Open;
+
+  public void SetState(WebSocketState state) => _state = state;
+
   public void EnqueueText(string text, bool endOfMessage = true, WebSocketState? nextState = null) {
     _receiveQueue.Enqueue(new ReceiveStep(
         Encoding.UTF8.GetBytes(text),
         WebSocketMessageType.Text,
         endOfMessage,
-        nextState,
-        null));
+        nextState));
     _receiveAvailable.Release();
   }
 
@@ -53,7 +58,6 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
         data,
         WebSocketMessageType.Binary,
         endOfMessage,
-        null,
         null));
     _receiveAvailable.Release();
   }
@@ -63,18 +67,7 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
         null,
         WebSocketMessageType.Close,
         true,
-        nextState,
-        null));
-    _receiveAvailable.Release();
-  }
-
-  public void EnqueueReceiveException(Exception exception) {
-    _receiveQueue.Enqueue(new ReceiveStep(
-        null,
-        WebSocketMessageType.Text,
-        true,
-        null,
-        exception));
+        nextState));
     _receiveAvailable.Release();
   }
 
@@ -93,17 +86,17 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
     return _sentMessages.ElementAt(index);
   }
 
-  public async Task ConnectAsync(Uri uri, CancellationToken cancellationToken) {
-    if (OnConnect is not null) {
-      await OnConnect(uri, cancellationToken);
-      return;
-    }
+  public override void Abort() => _state = WebSocketState.Aborted;
 
-    cancellationToken.ThrowIfCancellationRequested();
-    State = WebSocketState.Open;
-  }
+  public override Task SendAsync(
+      ArraySegment<byte> buffer,
+      WebSocketMessageType messageType,
+      bool endOfMessage,
+      CancellationToken cancellationToken) =>
+      SendAsync((ReadOnlyMemory<byte>)buffer, messageType, endOfMessage, cancellationToken)
+          .AsTask();
 
-  public async ValueTask SendAsync(
+  public override async ValueTask SendAsync(
       ReadOnlyMemory<byte> buffer,
       WebSocketMessageType messageType,
       bool endOfMessage,
@@ -118,7 +111,7 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
     _sentSignal.Release();
   }
 
-  public async Task<WebSocketReceiveResult> ReceiveAsync(
+  public override async Task<WebSocketReceiveResult> ReceiveAsync(
       ArraySegment<byte> buffer,
       CancellationToken cancellationToken) {
     if (OnReceive is not null) {
@@ -130,12 +123,8 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
       throw new InvalidOperationException("Receive queue unexpectedly empty.");
     }
 
-    if (step.Exception is not null) {
-      throw step.Exception;
-    }
-
     if (step.NextState is WebSocketState nextState) {
-      State = nextState;
+      _state = nextState;
     }
 
     if (step.MessageType == WebSocketMessageType.Close) {
@@ -152,7 +141,7 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
     return new WebSocketReceiveResult(payload.Length, step.MessageType, step.EndOfMessage);
   }
 
-  public async Task CloseAsync(
+  public override async Task CloseAsync(
       WebSocketCloseStatus closeStatus,
       string? statusDescription,
       CancellationToken cancellationToken) {
@@ -162,22 +151,22 @@ internal sealed class FakeTs6WebSocket : ITs6WebSocket {
       return;
     }
 
-    State = WebSocketState.Closed;
+    _state = WebSocketState.Closed;
   }
 
-  public Task CloseOutputAsync(
+  public override Task CloseOutputAsync(
       WebSocketCloseStatus closeStatus,
       string? statusDescription,
       CancellationToken cancellationToken) {
     CloseOutputCount++;
-    State = WebSocketState.Closed;
+    _state = WebSocketState.Closed;
     return Task.CompletedTask;
   }
 
-  public void Dispose() {
+  public override void Dispose() {
     DisposeCount++;
-    if (State == WebSocketState.Open) {
-      State = WebSocketState.Closed;
+    if (_state == WebSocketState.Open) {
+      _state = WebSocketState.Closed;
     }
   }
 }

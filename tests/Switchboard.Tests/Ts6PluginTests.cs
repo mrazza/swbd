@@ -493,7 +493,7 @@ public sealed class Ts6PluginTests {
       Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
     }
 
-    // Server closes connection (covers CloseOutputAsync on ClientWebSocketAdapter) -> reconnects
+    // Server closes connection (covers CloseOutputAsync on ClientWebSocket) -> reconnects
     // with newly persisted key.
     await server.CloseCurrentClientAsync();
 
