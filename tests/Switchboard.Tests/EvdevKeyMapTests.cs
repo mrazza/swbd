@@ -64,7 +64,8 @@ public sealed class EvdevKeyMapTests {
   public void AllDefinedKeyCodesRoundTripThroughEvdevCodesAndNames() {
     foreach (KeyCode key in Enum.GetValues<KeyCode>()) {
       if (key == KeyCode.None) {
-        Assert.False(EvdevKeyMap.TryToEvdevCode(key, out _));
+        Assert.False(EvdevKeyMap.TryToEvdevCode(key, out ushort noneCode));
+        Assert.Equal((ushort)0, noneCode);
         continue;
       }
 
@@ -78,6 +79,40 @@ public sealed class EvdevKeyMapTests {
       Assert.True(EvdevKeyMap.TryParseEvdevName(evdevName, out KeyCode fromName));
       Assert.Equal(key, fromName);
     }
+  }
+
+  [Fact]
+  public void UnmappedAndOutOfRangeValuesReturnFalse() {
+    Assert.False(EvdevKeyMap.TryToKeyCode(0, out KeyCode unmappedKey));
+    Assert.Equal(KeyCode.None, unmappedKey);
+    Assert.False(EvdevKeyMap.TryToKeyCode(0x2ff, out KeyCode unmappedHighKey));
+    Assert.Equal(KeyCode.None, unmappedHighKey);
+    Assert.False(EvdevKeyMap.TryToKeyCode(0x300, out KeyCode outOfRangeKey));
+    Assert.Equal(KeyCode.None, outOfRangeKey);
+    Assert.False(EvdevKeyMap.TryToKeyCode(ushort.MaxValue, out KeyCode maxKey));
+    Assert.Equal(KeyCode.None, maxKey);
+
+    Assert.False(EvdevKeyMap.TryToEvdevCode((KeyCode)(-1), out ushort negCode));
+    Assert.Equal((ushort)0, negCode);
+    Assert.False(EvdevKeyMap.TryToEvdevCode((KeyCode)9999, out ushort largeCode));
+    Assert.Equal((ushort)0, largeCode);
+
+    Assert.False(EvdevKeyMap.TryGetEvdevName(0, out string unmappedName));
+    Assert.Equal(string.Empty, unmappedName);
+    Assert.False(EvdevKeyMap.TryGetEvdevName(0x300, out string outOfRangeName));
+    Assert.Equal(string.Empty, outOfRangeName);
+
+    Assert.False(EvdevKeyMap.TryParseEvdevName(null!, out KeyCode nullParsed));
+    Assert.Equal(KeyCode.None, nullParsed);
+    Assert.False(EvdevKeyMap.TryParseEvdevName("", out KeyCode emptyParsed));
+    Assert.Equal(KeyCode.None, emptyParsed);
+    Assert.False(EvdevKeyMap.TryParseEvdevName("   ", out KeyCode wsParsed));
+    Assert.Equal(KeyCode.None, wsParsed);
+    Assert.False(EvdevKeyMap.TryParseEvdevName("KEY_DOES_NOT_EXIST", out KeyCode unknownParsed));
+    Assert.Equal(KeyCode.None, unknownParsed);
+
+    Assert.True(EvdevKeyMap.TryParseEvdevName("  key_a  ", out KeyCode trimmedParsed));
+    Assert.Equal(KeyCode.A, trimmedParsed);
   }
 
   [Theory]

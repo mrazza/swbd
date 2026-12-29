@@ -13,14 +13,20 @@ internal sealed unsafe class UinputMirror : IDisposable {
 
   private readonly EvdevDevice _device;
   private readonly ILogger _logger;
+  private readonly ILinuxSyscalls _syscalls;
   private readonly List<NativeMethods.InputEventNative> _frameBuffer = [];
   private int _uinputFd;
   private bool _disposed;
 
-  private UinputMirror(EvdevDevice device, int uinputFd, ILogger logger) {
+  private UinputMirror(
+      EvdevDevice device,
+      int uinputFd,
+      ILogger logger,
+      ILinuxSyscalls syscalls) {
     _device = device;
     _uinputFd = uinputFd;
     _logger = logger;
+    _syscalls = syscalls;
   }
 
   public static bool MatchesAnyRule(EvdevDevice device, IReadOnlyList<SwallowRule> rules) {
@@ -34,27 +40,30 @@ internal sealed unsafe class UinputMirror : IDisposable {
     return false;
   }
 
-  public static UinputMirror? TryCreate(EvdevDevice device, ILogger? logger) {
+  public static UinputMirror? TryCreate(
+      EvdevDevice device,
+      ILogger? logger,
+      ILinuxSyscalls syscalls) {
     ILogger resolvedLogger = logger ?? NullLogger.Instance;
-    if (!WaitForHeldKeysRelease(device.Fd)) {
+    if (!WaitForHeldKeysRelease(device.Fd, syscalls)) {
       Log.ProceedingWithUinputGrabWhileHeld(resolvedLogger, device.Name);
     }
 
-    int uinputFd = NativeMethods.Open(
+    int uinputFd = syscalls.Open(
         _uinputPath,
         NativeMethods.OpenWriteOnly | NativeMethods.OpenNonBlock | NativeMethods.OpenCloExec);
 
     if (uinputFd < 0) {
-      int errno = Marshal.GetLastPInvokeError();
+      int errno = syscalls.GetLastError();
       Log.CannotOpenUinput(resolvedLogger, _uinputPath, errno, device.Name);
       return null;
     }
 
     bool deviceCreated = false;
     try {
-      if (!CloneCapabilities(device.Fd, uinputFd)) {
+      if (!CloneCapabilities(device.Fd, uinputFd, syscalls)) {
         Log.CloneCapabilitiesFailed(resolvedLogger, device.Name, _uinputPath);
-        NativeMethods.Close(uinputFd);
+        syscalls.Close(uinputFd);
         return null;
       }
 
@@ -66,38 +75,41 @@ internal sealed unsafe class UinputMirror : IDisposable {
           setup.Name,
           NativeMethods.UinputMaxNameSize);
 
-      if (NativeMethods.Ioctl(uinputFd, NativeMethods.UiDevSetup, &setup) < 0) {
-        int errno = Marshal.GetLastPInvokeError();
+      if (syscalls.Ioctl(
+              uinputFd,
+              NativeMethods.UiDevSetup,
+              MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref setup, 1))) < 0) {
+        int errno = syscalls.GetLastError();
         Log.UiDevSetupFailed(resolvedLogger, device.Name, errno);
-        NativeMethods.Close(uinputFd);
+        syscalls.Close(uinputFd);
         return null;
       }
 
-      if (NativeMethods.Ioctl(uinputFd, NativeMethods.UiDevCreate, (nuint)0) < 0) {
-        int errno = Marshal.GetLastPInvokeError();
+      if (syscalls.Ioctl(uinputFd, NativeMethods.UiDevCreate, (nuint)0) < 0) {
+        int errno = syscalls.GetLastError();
         Log.UiDevCreateFailed(resolvedLogger, device.Name, errno);
-        NativeMethods.Close(uinputFd);
+        syscalls.Close(uinputFd);
         return null;
       }
 
       deviceCreated = true;
 
-      if (NativeMethods.Ioctl(device.Fd, NativeMethods.EviocGrab, (nuint)1) < 0) {
-        int errno = Marshal.GetLastPInvokeError();
+      if (syscalls.Ioctl(device.Fd, NativeMethods.EviocGrab, (nuint)1) < 0) {
+        int errno = syscalls.GetLastError();
         Log.EviocGrabFailed(resolvedLogger, device.Name, device.Path, errno);
-        _ = NativeMethods.Ioctl(uinputFd, NativeMethods.UiDevDestroy, (nuint)0);
-        NativeMethods.Close(uinputFd);
+        _ = syscalls.Ioctl(uinputFd, NativeMethods.UiDevDestroy, (nuint)0);
+        syscalls.Close(uinputFd);
         return null;
       }
 
       Log.CreatedUinputMirror(resolvedLogger, device.Name, device.Path);
-      return new UinputMirror(device, uinputFd, resolvedLogger);
+      return new UinputMirror(device, uinputFd, resolvedLogger, syscalls);
     } catch {
       if (deviceCreated) {
-        _ = NativeMethods.Ioctl(uinputFd, NativeMethods.UiDevDestroy, (nuint)0);
+        _ = syscalls.Ioctl(uinputFd, NativeMethods.UiDevDestroy, (nuint)0);
       }
 
-      NativeMethods.Close(uinputFd);
+      syscalls.Close(uinputFd);
       throw;
     }
   }
@@ -129,14 +141,12 @@ internal sealed unsafe class UinputMirror : IDisposable {
     _disposed = true;
 
     if (_device.Fd >= 0) {
-      _ = NativeMethods.Ioctl(_device.Fd, NativeMethods.EviocGrab, (nuint)0);
+      _ = _syscalls.Ioctl(_device.Fd, NativeMethods.EviocGrab, (nuint)0);
     }
 
-    if (_uinputFd >= 0) {
-      _ = NativeMethods.Ioctl(_uinputFd, NativeMethods.UiDevDestroy, (nuint)0);
-      _ = NativeMethods.Close(_uinputFd);
-      _uinputFd = -1;
-    }
+    _ = _syscalls.Ioctl(_uinputFd, NativeMethods.UiDevDestroy, (nuint)0);
+    _ = _syscalls.Close(_uinputFd);
+    _uinputFd = -1;
   }
 
   private void FlushFrame(
@@ -175,7 +185,7 @@ internal sealed unsafe class UinputMirror : IDisposable {
         if (swallow) {
           dropFlags[i] = true;
           keptCount--;
-          if (lastMscScanIndex >= 0 && !dropFlags[lastMscScanIndex]) {
+          if (lastMscScanIndex >= 0) {
             dropFlags[lastMscScanIndex] = true;
             keptCount--;
           }
@@ -209,51 +219,46 @@ internal sealed unsafe class UinputMirror : IDisposable {
   }
 
   private void WriteEvents(ReadOnlySpan<NativeMethods.InputEventNative> events) {
-    if (_uinputFd < 0 || events.IsEmpty) {
+    if (_uinputFd < 0) {
       return;
     }
 
-    int totalBytes = events.Length * sizeof(NativeMethods.InputEventNative);
-    fixed (NativeMethods.InputEventNative* pEvents = events) {
-      byte* ptr = (byte*)pEvents;
-      int offset = 0;
-      while (offset < totalBytes) {
-        nint written = NativeMethods.Write(_uinputFd, ptr + offset, (nuint)(totalBytes - offset));
-        if (written > 0) {
-          offset += (int)written;
+    ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(events);
+    int offset = 0;
+    while (offset < bytes.Length) {
+      nint written = _syscalls.Write(_uinputFd, bytes[offset..]);
+      if (written > 0) {
+        offset += (int)written;
+        continue;
+      }
+
+      if (written < 0) {
+        int errno = _syscalls.GetLastError();
+        if (errno == NativeMethods.ErrnoEintr) {
           continue;
         }
 
-        if (written < 0) {
-          int errno = Marshal.GetLastPInvokeError();
-          if (errno == NativeMethods.ErrnoEintr) {
-            continue;
-          }
-
-          if (errno != NativeMethods.ErrnoEagain) {
-            Log.UinputWriteFailed(_logger, _device.Name, errno);
-          }
+        if (errno != NativeMethods.ErrnoEagain) {
+          Log.UinputWriteFailed(_logger, _device.Name, errno);
         }
-
-        break;
       }
+
+      break;
     }
   }
 
-  private static bool WaitForHeldKeysRelease(int deviceFd) {
+  private static bool WaitForHeldKeysRelease(int deviceFd, ILinuxSyscalls syscalls) {
     const int keyBytes = (NativeMethods.KeyCnt + 7) / 8;
     Span<byte> keyState = stackalloc byte[keyBytes];
     int maxIterations = _keyReleasePollTimeoutMs / _keyReleasePollIntervalMs;
 
     for (int attempt = 0; attempt <= maxIterations; attempt++) {
       keyState.Clear();
-      fixed (byte* pKeyState = keyState) {
-        if (NativeMethods.Ioctl(
-                deviceFd,
-                NativeMethods.EviocGkey((uint)keyState.Length),
-                pKeyState) < 0) {
-          return false;
-        }
+      if (syscalls.Ioctl(
+              deviceFd,
+              NativeMethods.EviocGkey((uint)keyState.Length),
+              keyState) < 0) {
+        return false;
       }
 
       bool anyPressed = false;
@@ -269,23 +274,21 @@ internal sealed unsafe class UinputMirror : IDisposable {
       }
 
       if (attempt < maxIterations) {
-        Thread.Sleep(_keyReleasePollIntervalMs);
+        syscalls.Sleep(_keyReleasePollIntervalMs);
       }
     }
 
     return false;
   }
 
-  private static bool CloneCapabilities(int srcFd, int uinputFd) {
+  private static bool CloneCapabilities(int srcFd, int uinputFd, ILinuxSyscalls syscalls) {
     Span<byte> evBits = stackalloc byte[(NativeMethods.EvMax / 8) + 1];
     evBits.Clear();
-    fixed (byte* pEvBits = evBits) {
-      if (NativeMethods.Ioctl(
-              srcFd,
-              NativeMethods.EviocGbit(0, (uint)evBits.Length),
-              pEvBits) < 0) {
-        return false;
-      }
+    if (syscalls.Ioctl(
+            srcFd,
+            NativeMethods.EviocGbit(0, (uint)evBits.Length),
+            evBits) < 0) {
+      return false;
     }
 
     // Deliberately omit EV_REP so the kernel does not run a second autorepeat timer on top of
@@ -296,58 +299,62 @@ internal sealed unsafe class UinputMirror : IDisposable {
             evBits,
             NativeMethods.EvKey,
             NativeMethods.KeyCnt,
-            NativeMethods.UiSetKeyBit) ||
+            NativeMethods.UiSetKeyBit,
+            syscalls) ||
         !CloneEventBits(
             srcFd,
             uinputFd,
             evBits,
             NativeMethods.EvRel,
             NativeMethods.RelCnt,
-            NativeMethods.UiSetRelBit) ||
-        !CloneAbsAxisBits(srcFd, uinputFd, evBits) ||
+            NativeMethods.UiSetRelBit,
+            syscalls) ||
+        !CloneAbsAxisBits(srcFd, uinputFd, evBits, syscalls) ||
         !CloneEventBits(
             srcFd,
             uinputFd,
             evBits,
             NativeMethods.EvMsc,
             NativeMethods.MscCnt,
-            NativeMethods.UiSetMscBit) ||
+            NativeMethods.UiSetMscBit,
+            syscalls) ||
         !CloneEventBits(
             srcFd,
             uinputFd,
             evBits,
             NativeMethods.EvSw,
             NativeMethods.SwCnt,
-            NativeMethods.UiSetSwBit) ||
+            NativeMethods.UiSetSwBit,
+            syscalls) ||
         !CloneEventBits(
             srcFd,
             uinputFd,
             evBits,
             NativeMethods.EvLed,
             NativeMethods.LedCnt,
-            NativeMethods.UiSetLedBit) ||
+            NativeMethods.UiSetLedBit,
+            syscalls) ||
         !CloneEventBits(
             srcFd,
             uinputFd,
             evBits,
             NativeMethods.EvSnd,
             NativeMethods.SndCnt,
-            NativeMethods.UiSetSndBit)) {
+            NativeMethods.UiSetSndBit,
+            syscalls)) {
       return false;
     }
 
     Span<byte> propBits = stackalloc byte[(NativeMethods.InputPropCnt + 7) / 8];
     propBits.Clear();
-    fixed (byte* pPropBits = propBits) {
-      if (NativeMethods.Ioctl(
-              srcFd,
-              NativeMethods.EviocGprop((uint)propBits.Length),
-              pPropBits) >= 0) {
-        for (int prop = 0; prop < NativeMethods.InputPropCnt; prop++) {
-          if (EvdevDevice.TestBit(propBits, prop) &&
-              NativeMethods.Ioctl(uinputFd, NativeMethods.UiSetPropBit, (nuint)prop) < 0) {
-            return false;
-          }
+    if (syscalls.Ioctl(
+            srcFd,
+            NativeMethods.EviocGprop((uint)propBits.Length),
+            propBits) >= 0) {
+      for (int prop = 0; prop < NativeMethods.InputPropCnt; prop++) {
+        if (EvdevDevice.TestBit(propBits, prop) &&
+            syscalls.Ioctl(uinputFd, NativeMethods.UiSetPropBit, (nuint)prop) < 0) {
+          return false;
         }
       }
     }
@@ -361,29 +368,28 @@ internal sealed unsafe class UinputMirror : IDisposable {
       ReadOnlySpan<byte> evBits,
       ushort evType,
       int maxCount,
-      nuint uiSetBitIoctl) {
+      nuint uiSetBitIoctl,
+      ILinuxSyscalls syscalls) {
     if (!EvdevDevice.TestBit(evBits, evType)) {
       return true;
     }
 
-    if (NativeMethods.Ioctl(uinputFd, NativeMethods.UiSetEvBit, evType) < 0) {
+    if (syscalls.Ioctl(uinputFd, NativeMethods.UiSetEvBit, evType) < 0) {
       return false;
     }
 
     Span<byte> bits = stackalloc byte[(maxCount + 7) / 8];
     bits.Clear();
-    fixed (byte* pBits = bits) {
-      if (NativeMethods.Ioctl(
-              srcFd,
-              NativeMethods.EviocGbit(evType, (uint)bits.Length),
-              pBits) < 0) {
-        return false;
-      }
+    if (syscalls.Ioctl(
+            srcFd,
+            NativeMethods.EviocGbit(evType, (uint)bits.Length),
+            bits) < 0) {
+      return false;
     }
 
     for (int code = 0; code < maxCount; code++) {
       if (EvdevDevice.TestBit(bits, code) &&
-          NativeMethods.Ioctl(uinputFd, uiSetBitIoctl, (nuint)code) < 0) {
+          syscalls.Ioctl(uinputFd, uiSetBitIoctl, (nuint)code) < 0) {
         return false;
       }
     }
@@ -391,24 +397,26 @@ internal sealed unsafe class UinputMirror : IDisposable {
     return true;
   }
 
-  private static bool CloneAbsAxisBits(int srcFd, int uinputFd, ReadOnlySpan<byte> evBits) {
+  private static bool CloneAbsAxisBits(
+      int srcFd,
+      int uinputFd,
+      ReadOnlySpan<byte> evBits,
+      ILinuxSyscalls syscalls) {
     if (!EvdevDevice.TestBit(evBits, NativeMethods.EvAbs)) {
       return true;
     }
 
-    if (NativeMethods.Ioctl(uinputFd, NativeMethods.UiSetEvBit, NativeMethods.EvAbs) < 0) {
+    if (syscalls.Ioctl(uinputFd, NativeMethods.UiSetEvBit, NativeMethods.EvAbs) < 0) {
       return false;
     }
 
     Span<byte> absBits = stackalloc byte[(NativeMethods.AbsCnt + 7) / 8];
     absBits.Clear();
-    fixed (byte* pAbsBits = absBits) {
-      if (NativeMethods.Ioctl(
-              srcFd,
-              NativeMethods.EviocGbit(NativeMethods.EvAbs, (uint)absBits.Length),
-              pAbsBits) < 0) {
-        return false;
-      }
+    if (syscalls.Ioctl(
+            srcFd,
+            NativeMethods.EviocGbit(NativeMethods.EvAbs, (uint)absBits.Length),
+            absBits) < 0) {
+      return false;
     }
 
     for (int absCode = 0; absCode < NativeMethods.AbsCnt; absCode++) {
@@ -416,12 +424,15 @@ internal sealed unsafe class UinputMirror : IDisposable {
         continue;
       }
 
-      if (NativeMethods.Ioctl(uinputFd, NativeMethods.UiSetAbsBit, (nuint)absCode) < 0) {
+      if (syscalls.Ioctl(uinputFd, NativeMethods.UiSetAbsBit, (nuint)absCode) < 0) {
         return false;
       }
 
       NativeMethods.InputAbsInfo absInfo = default;
-      if (NativeMethods.Ioctl(srcFd, NativeMethods.EviocGabs((uint)absCode), &absInfo) < 0) {
+      if (syscalls.Ioctl(
+              srcFd,
+              NativeMethods.EviocGabs((uint)absCode),
+              MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref absInfo, 1))) < 0) {
         continue;
       }
 
@@ -430,7 +441,10 @@ internal sealed unsafe class UinputMirror : IDisposable {
         Reserved = 0,
         AbsInfo = absInfo,
       };
-      if (NativeMethods.Ioctl(uinputFd, NativeMethods.UiAbsSetup, &absSetup) < 0) {
+      if (syscalls.Ioctl(
+              uinputFd,
+              NativeMethods.UiAbsSetup,
+              MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref absSetup, 1))) < 0) {
         return false;
       }
     }
@@ -438,9 +452,7 @@ internal sealed unsafe class UinputMirror : IDisposable {
     return true;
   }
 
-  private static void WriteTruncatedUtf8Name(string name, byte* dest, int maxBufferBytes) {
-    int maxTextBytes = maxBufferBytes - 1;
-    byte[] utf8 = Encoding.UTF8.GetBytes(name);
+  internal static int GetUtf8TruncationLength(ReadOnlySpan<byte> utf8, int maxTextBytes) {
     int length = Math.Min(utf8.Length, maxTextBytes);
 
     if (utf8.Length > maxTextBytes) {
@@ -448,6 +460,13 @@ internal sealed unsafe class UinputMirror : IDisposable {
         length--;
       }
     }
+
+    return length;
+  }
+
+  private static void WriteTruncatedUtf8Name(string name, byte* dest, int maxBufferBytes) {
+    byte[] utf8 = Encoding.UTF8.GetBytes(name);
+    int length = GetUtf8TruncationLength(utf8, maxBufferBytes - 1);
 
     for (int i = 0; i < length; i++) {
       dest[i] = utf8[i];
