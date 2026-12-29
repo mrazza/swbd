@@ -6,6 +6,9 @@ using Switchboard.Abstractions;
 
 namespace Switchboard.Input.Linux;
 
+/// <summary>
+/// Grabs an evdev device and mirrors non-swallowed input frames through a virtual uinput device.
+/// </summary>
 internal sealed unsafe class UinputMirror : IDisposable {
   private const string _uinputPath = "/dev/uinput";
   private const int _keyReleasePollTimeoutMs = 500;
@@ -29,6 +32,9 @@ internal sealed unsafe class UinputMirror : IDisposable {
     _syscalls = syscalls;
   }
 
+  /// <summary>
+  /// Returns whether <paramref name="device"/> matches any rule in <paramref name="rules"/>.
+  /// </summary>
   public static bool MatchesAnyRule(EvdevDevice device, IReadOnlyList<SwallowRule> rules) {
     for (int i = 0; i < rules.Count; i++) {
       SwallowRule rule = rules[i];
@@ -40,6 +46,10 @@ internal sealed unsafe class UinputMirror : IDisposable {
     return false;
   }
 
+  /// <summary>
+  /// Creates a virtual uinput mirror and grabs <paramref name="device"/>, returning
+  /// <see langword="null"/> on failure.
+  /// </summary>
   public static UinputMirror? TryCreate(
       EvdevDevice device,
       ILogger? logger,
@@ -115,6 +125,9 @@ internal sealed unsafe class UinputMirror : IDisposable {
     }
   }
 
+  /// <summary>
+  /// Buffers a native evdev event and flushes or forwards frames on sync boundaries.
+  /// </summary>
   public void ProcessNativeEvent(
       in NativeMethods.InputEventNative ev,
       InputEventHandler onEvent) {
@@ -134,6 +147,7 @@ internal sealed unsafe class UinputMirror : IDisposable {
     _frameBuffer.Add(ev);
   }
 
+  /// <inheritdoc />
   public void Dispose() {
     if (_disposed) {
       return;
@@ -150,6 +164,10 @@ internal sealed unsafe class UinputMirror : IDisposable {
     _uinputFd = -1;
   }
 
+  /// <summary>
+  /// Computes the largest byte length within <paramref name="maxTextBytes"/> that ends on a valid
+  /// UTF-8 code point boundary.
+  /// </summary>
   internal static int GetUtf8TruncationLength(ReadOnlySpan<byte> utf8, int maxTextBytes) {
     int length = Math.Min(utf8.Length, maxTextBytes);
 
