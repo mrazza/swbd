@@ -33,6 +33,9 @@ public sealed class LinuxEvdevInputProvider : IInputProvider {
           EvdevDevice.DefaultSysfsInputRoot) {
   }
 
+  /// <summary>
+  /// Initializes a new <see cref="LinuxEvdevInputProvider"/> with custom syscall and path seams.
+  /// </summary>
   internal LinuxEvdevInputProvider(
       ILogger? logger,
       ILinuxSyscalls syscalls,

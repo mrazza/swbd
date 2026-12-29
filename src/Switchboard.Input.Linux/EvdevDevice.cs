@@ -7,7 +7,11 @@ using Switchboard.Abstractions;
 
 namespace Switchboard.Input.Linux;
 
+/// <summary>
+/// Represents an opened Linux evdev input device, its capabilities, and active key state.
+/// </summary>
 internal sealed class EvdevDevice : IDisposable {
+  /// <summary>Default sysfs root directory for inspecting input device metadata.</summary>
   public const string DefaultSysfsInputRoot = "/sys/class/input";
   private static readonly HashSet<KeyCode> _emptyKeys = [];
 
@@ -15,22 +19,31 @@ internal sealed class EvdevDevice : IDisposable {
   private readonly HashSet<KeyCode> _pressedKeys = [];
   private readonly ILinuxSyscalls _syscalls;
 
+  /// <summary>Native file descriptor for this evdev device, or <c>-1</c> after disposal.</summary>
   public int Fd => _fd;
 
+  /// <summary>Stable identifier for this device, matching its device node path.</summary>
   public string Id => Path;
 
+  /// <summary>Device node path (for example, <c>/dev/input/event0</c>).</summary>
   public string Path { get; }
 
+  /// <summary>Human-readable device name reported by <c>EVIOCGNAME</c>.</summary>
   public string Name { get; }
 
+  /// <summary>Hardware bus, vendor, product, and version identifiers for this device.</summary>
   public NativeMethods.InputId InputId { get; }
 
+  /// <summary>Whether the device advertises standard keyboard key codes.</summary>
   public bool HasKeyboardKeys { get; }
 
+  /// <summary>Whether the device advertises standard mouse button codes.</summary>
   public bool HasMouseButtons { get; }
 
+  /// <summary>Set of Switchboard key codes supported by this device.</summary>
   public IReadOnlySet<KeyCode> SupportedKeys => _supportedKeys;
 
+  /// <summary>Optional virtual uinput mirror used when swallowing keys on this device.</summary>
   public UinputMirror? Mirror { get; set; }
 
   private int _fd;
@@ -55,6 +68,10 @@ internal sealed class EvdevDevice : IDisposable {
     _syscalls = syscalls;
   }
 
+  /// <summary>
+  /// Attempts to open and classify an evdev device node, returning <see langword="null"/> if the
+  /// device cannot be opened, is virtual, or has no keyboard or mouse capabilities.
+  /// </summary>
   public static EvdevDevice? TryOpen(
       string path,
       ILogger? logger,
@@ -136,6 +153,9 @@ internal sealed class EvdevDevice : IDisposable {
     }
   }
 
+  /// <summary>
+  /// Attempts to read metadata for an inaccessible evdev device node from sysfs.
+  /// </summary>
   public static InputDeviceInfo? TryReadInaccessibleInfo(
       string path,
       string sysfsInputRoot = DefaultSysfsInputRoot,
@@ -196,6 +216,9 @@ internal sealed class EvdevDevice : IDisposable {
         IsAccessible: false);
   }
 
+  /// <summary>
+  /// Parses a space-separated hexadecimal sysfs capability bitmap into a little-endian byte span.
+  /// </summary>
   public static bool TryParseSysfsBitmap(
       string text,
       Span<byte> destination,
@@ -235,13 +258,18 @@ internal sealed class EvdevDevice : IDisposable {
     return true;
   }
 
+  /// <summary>Returns whether this device supports <paramref name="key"/>.</summary>
   public bool HasKey(KeyCode key) => _supportedKeys.Contains(key);
 
+  /// <summary>
+  /// Returns whether this device matches an optional path or case-insensitive name filter.
+  /// </summary>
   public bool MatchesFilter(string? deviceFilter) =>
       deviceFilter is null ||
       Path.Equals(deviceFilter, StringComparison.OrdinalIgnoreCase) ||
       Name.Contains(deviceFilter, StringComparison.OrdinalIgnoreCase);
 
+  /// <summary>Updates the tracked set of currently held keys for this device.</summary>
   public void TrackKeyState(KeyCode key, KeyEventType type) {
     if (key == KeyCode.None) {
       return;
@@ -254,6 +282,7 @@ internal sealed class EvdevDevice : IDisposable {
     }
   }
 
+  /// <summary>Returns all currently held keys and clears the tracked pressed-key set.</summary>
   public List<KeyCode> DrainPressedKeys() {
     if (_pressedKeys.Count == 0) {
       return [];
@@ -264,9 +293,13 @@ internal sealed class EvdevDevice : IDisposable {
     return pressed;
   }
 
+  /// <summary>Creates an <see cref="InputDeviceInfo"/> snapshot for this device.</summary>
   public InputDeviceInfo ToDeviceInfo() =>
       new(Id, Name, Path, HasKeyboardKeys, HasMouseButtons, _supportedKeys);
 
+  /// <summary>
+  /// Returns whether the bit at <paramref name="bitIndex"/> is set in <paramref name="bits"/>.
+  /// </summary>
   public static bool TestBit(ReadOnlySpan<byte> bits, int bitIndex) {
     int byteIndex = bitIndex >> 3;
     if ((uint)byteIndex >= (uint)bits.Length) {
@@ -276,6 +309,7 @@ internal sealed class EvdevDevice : IDisposable {
     return (bits[byteIndex] & (1 << (bitIndex & 7))) != 0;
   }
 
+  /// <inheritdoc />
   public void Dispose() {
     if (_disposed) {
       return;
