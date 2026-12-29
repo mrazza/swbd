@@ -139,26 +139,21 @@ internal sealed class EvdevDevice : IDisposable {
   public static InputDeviceInfo? TryReadInaccessibleInfo(
       string path,
       string sysfsInputRoot = DefaultSysfsInputRoot,
-      int? bitsPerWord = null,
-      ILinuxSyscalls? syscalls = null) {
-    ILinuxSyscalls resolvedSyscalls = syscalls ?? LinuxSyscalls.Instance;
+      int? bitsPerWord = null) {
     string eventName = System.IO.Path.GetFileName(path);
     string deviceDir = System.IO.Path.Combine(sysfsInputRoot, eventName, "device");
 
     string name = TryReadTrimmedFile(
-        System.IO.Path.Combine(deviceDir, "name"),
-        resolvedSyscalls) ?? "Unknown Device";
+        System.IO.Path.Combine(deviceDir, "name")) ?? "Unknown Device";
     if (EvdevKeyMap.IsVirtualSwitchboardDevice(name)) {
       return null;
     }
 
-    int wordBits = bitsPerWord ?? (IntPtr.Size * 8);
+    int wordBits = bitsPerWord ?? (nint.Size * 8);
     string? evText = TryReadTrimmedFile(
-        System.IO.Path.Combine(deviceDir, "capabilities", "ev"),
-        resolvedSyscalls);
+        System.IO.Path.Combine(deviceDir, "capabilities", "ev"));
     string? keyText = TryReadTrimmedFile(
-        System.IO.Path.Combine(deviceDir, "capabilities", "key"),
-        resolvedSyscalls);
+        System.IO.Path.Combine(deviceDir, "capabilities", "key"));
 
     if (evText is not null && keyText is not null) {
       Span<byte> evBits = stackalloc byte[(NativeMethods.EvMax / 8) + 1];
@@ -321,13 +316,13 @@ internal sealed class EvdevDevice : IDisposable {
     return supportedKeys;
   }
 
-  private static string? TryReadTrimmedFile(string filePath, ILinuxSyscalls syscalls) {
+  private static string? TryReadTrimmedFile(string filePath) {
     try {
-      if (!syscalls.FileExists(filePath)) {
+      if (!File.Exists(filePath)) {
         return null;
       }
 
-      string text = syscalls.ReadAllText(filePath).Trim();
+      string text = File.ReadAllText(filePath).Trim();
       return text.Length > 0 ? text : null;
     } catch (IOException) {
       return null;

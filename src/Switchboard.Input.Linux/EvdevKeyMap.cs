@@ -102,7 +102,7 @@ public static class EvdevKeyMap {
       byName[evdevName] = key;
     }
 
-    // Navigation & control
+    // Navigation & control.
     Register(1, KeyCode.Escape, "KEY_ESC");
     Register(14, KeyCode.Backspace, "KEY_BACKSPACE");
     Register(15, KeyCode.Tab, "KEY_TAB");
@@ -125,7 +125,7 @@ public static class EvdevKeyMap {
     Register(119, KeyCode.Pause, "KEY_PAUSE");
     Register(139, KeyCode.Menu, "KEY_MENU");
 
-    // Digits
+    // Digits.
     Register(2, KeyCode.D1, "KEY_1");
     Register(3, KeyCode.D2, "KEY_2");
     Register(4, KeyCode.D3, "KEY_3");
@@ -137,7 +137,7 @@ public static class EvdevKeyMap {
     Register(10, KeyCode.D9, "KEY_9");
     Register(11, KeyCode.D0, "KEY_0");
 
-    // Letters (QWERTY order in input-event-codes.h)
+    // Letters (QWERTY order in input-event-codes.h).
     Register(16, KeyCode.Q, "KEY_Q");
     Register(17, KeyCode.W, "KEY_W");
     Register(18, KeyCode.E, "KEY_E");
@@ -165,7 +165,7 @@ public static class EvdevKeyMap {
     Register(49, KeyCode.N, "KEY_N");
     Register(50, KeyCode.M, "KEY_M");
 
-    // Punctuation
+    // Punctuation.
     Register(12, KeyCode.Minus, "KEY_MINUS");
     Register(13, KeyCode.Equal, "KEY_EQUAL");
     Register(26, KeyCode.LeftBracket, "KEY_LEFTBRACE");
@@ -178,7 +178,7 @@ public static class EvdevKeyMap {
     Register(52, KeyCode.Period, "KEY_DOT");
     Register(53, KeyCode.Slash, "KEY_SLASH");
 
-    // Modifiers
+    // Modifiers.
     Register(29, KeyCode.LeftCtrl, "KEY_LEFTCTRL");
     Register(42, KeyCode.LeftShift, "KEY_LEFTSHIFT");
     Register(54, KeyCode.RightShift, "KEY_RIGHTSHIFT");
@@ -188,7 +188,7 @@ public static class EvdevKeyMap {
     Register(125, KeyCode.LeftMeta, "KEY_LEFTMETA");
     Register(126, KeyCode.RightMeta, "KEY_RIGHTMETA");
 
-    // Function keys
+    // Function keys.
     Register(59, KeyCode.F1, "KEY_F1");
     Register(60, KeyCode.F2, "KEY_F2");
     Register(61, KeyCode.F3, "KEY_F3");
@@ -214,7 +214,7 @@ public static class EvdevKeyMap {
     Register(193, KeyCode.F23, "KEY_F23");
     Register(194, KeyCode.F24, "KEY_F24");
 
-    // Numpad
+    // Numpad.
     Register(55, KeyCode.NumpadMultiply, "KEY_KPASTERISK");
     Register(69, KeyCode.NumLock, "KEY_NUMLOCK");
     Register(71, KeyCode.Numpad7, "KEY_KP7");
@@ -233,7 +233,7 @@ public static class EvdevKeyMap {
     Register(96, KeyCode.NumpadEnter, "KEY_KPENTER");
     Register(98, KeyCode.NumpadDivide, "KEY_KPSLASH");
 
-    // Media / Audio
+    // Media / Audio.
     Register(113, KeyCode.Mute, "KEY_MUTE");
     Register(114, KeyCode.VolumeDown, "KEY_VOLUMEDOWN");
     Register(115, KeyCode.VolumeUp, "KEY_VOLUMEUP");
@@ -243,7 +243,7 @@ public static class EvdevKeyMap {
     Register(166, KeyCode.MediaStop, "KEY_STOPCD");
     Register(248, KeyCode.MicMute, "KEY_MICMUTE");
 
-    // Mouse buttons
+    // Mouse buttons.
     Register(0x110, KeyCode.MouseLeft, "BTN_LEFT");
     Register(0x111, KeyCode.MouseRight, "BTN_RIGHT");
     Register(0x112, KeyCode.MouseMiddle, "BTN_MIDDLE");

@@ -1,5 +1,4 @@
 using System.Text;
-using Microsoft.Extensions.Logging;
 using Switchboard.Abstractions;
 using Switchboard.Input.Linux;
 
@@ -163,30 +162,40 @@ public sealed class EvdevDeviceTests {
     Assert.Equal("Bad Key", badKey.Name);
     Assert.Empty(badKey.SupportedKeys);
 
-    // IOException and UnauthorizedAccessException via seam.
-    FakeLinuxSyscalls ioSyscalls = new() {
-      FileExistsOverride = _ => true,
-      ReadAllTextOverride = _ => throw new IOException("simulated io error"),
-    };
-    InputDeviceInfo? ioFallback = EvdevDevice.TryReadInaccessibleInfo(
-        "/dev/input/event13",
-        temp.Path,
-        bitsPerWord: 64,
-        syscalls: ioSyscalls);
-    Assert.NotNull(ioFallback);
-    Assert.Equal("Unknown Device", ioFallback.Name);
+    // Locked sysfs file triggers IOException.
+    CreateSysfsDevice(temp, "event13", "Locked Device", ev: "3", key: "40000000");
+    string lockedNamePath = temp.Combine("event13", "device", "name");
+    using (FileStream _ = new(
+        lockedNamePath,
+        FileMode.Open,
+        FileAccess.ReadWrite,
+        FileShare.None)) {
+      InputDeviceInfo? ioFallback = EvdevDevice.TryReadInaccessibleInfo(
+          "/dev/input/event13",
+          temp.Path,
+          bitsPerWord: 64);
+      Assert.NotNull(ioFallback);
+      Assert.Equal("Unknown Device", ioFallback.Name);
+    }
 
-    FakeLinuxSyscalls authSyscalls = new() {
-      FileExistsOverride = _ => true,
-      ReadAllTextOverride = _ => throw new UnauthorizedAccessException("simulated perm error"),
-    };
-    InputDeviceInfo? authFallback = EvdevDevice.TryReadInaccessibleInfo(
-        "/dev/input/event14",
-        temp.Path,
-        bitsPerWord: 64,
-        syscalls: authSyscalls);
-    Assert.NotNull(authFallback);
-    Assert.Equal("Unknown Device", authFallback.Name);
+    // Unreadable sysfs file triggers UnauthorizedAccessException.
+    if (OperatingSystem.IsLinux()) {
+      CreateSysfsDevice(temp, "event14", "No Access Device", ev: "3", key: "40000000");
+      string unreadableNamePath = temp.Combine("event14", "device", "name");
+      File.SetUnixFileMode(unreadableNamePath, UnixFileMode.None);
+      try {
+        InputDeviceInfo? authFallback = EvdevDevice.TryReadInaccessibleInfo(
+            "/dev/input/event14",
+            temp.Path,
+            bitsPerWord: 64);
+        Assert.NotNull(authFallback);
+        Assert.Equal("Unknown Device", authFallback.Name);
+      } finally {
+        File.SetUnixFileMode(
+            unreadableNamePath,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite);
+      }
+    }
   }
 
   [Fact]
@@ -351,7 +360,7 @@ public sealed class EvdevDeviceTests {
       Path = "/dev/input/event5",
       DeviceName = "Combo Board",
       InputId = new NativeMethods.InputId {
-        Bustype = 3,
+        BusType = 3,
         Vendor = 0x1111,
         Product = 0x2222,
         Version = 0x0100,

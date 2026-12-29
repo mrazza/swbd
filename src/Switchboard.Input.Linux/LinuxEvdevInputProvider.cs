@@ -26,7 +26,11 @@ public sealed class LinuxEvdevInputProvider : IInputProvider {
   /// Initializes a new <see cref="LinuxEvdevInputProvider"/> with an optional logger.
   /// </summary>
   public LinuxEvdevInputProvider(ILogger? logger = null)
-      : this(logger, LinuxSyscalls.Instance, _defaultInputDirectory, EvdevDevice.DefaultSysfsInputRoot) {
+      : this(
+          logger,
+          LinuxSyscalls.Instance,
+          _defaultInputDirectory,
+          EvdevDevice.DefaultSysfsInputRoot) {
   }
 
   internal LinuxEvdevInputProvider(
@@ -57,8 +61,7 @@ public sealed class LinuxEvdevInputProvider : IInputProvider {
       if (permissionDenied) {
         InputDeviceInfo? inaccessible = EvdevDevice.TryReadInaccessibleInfo(
             path,
-            _sysfsInputRoot,
-            syscalls: _syscalls);
+            _sysfsInputRoot);
         if (inaccessible is not null) {
           devices.Add(inaccessible);
           permissionDeniedCount++;
@@ -165,8 +168,7 @@ public sealed class LinuxEvdevInputProvider : IInputProvider {
         }
 
         if (permissionDenied &&
-            EvdevDevice.TryReadInaccessibleInfo(path, _sysfsInputRoot, syscalls: _syscalls)
-                is not null) {
+            EvdevDevice.TryReadInaccessibleInfo(path, _sysfsInputRoot) is not null) {
           permissionDeniedCount++;
         }
       }
@@ -448,7 +450,9 @@ public sealed class LinuxEvdevInputProvider : IInputProvider {
 
   private void SignalWake(int wakeFd) {
     ulong value = 1;
-    _ = _syscalls.Write(wakeFd, MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref value, 1)));
+    ReadOnlySpan<byte> bytes =
+        MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref value, 1));
+    _ = _syscalls.Write(wakeFd, bytes);
   }
 
   private void DrainEventFd(int wakeFd) {

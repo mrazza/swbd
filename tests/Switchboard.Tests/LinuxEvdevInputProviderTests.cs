@@ -72,7 +72,9 @@ public sealed class LinuxEvdevInputProviderTests {
     Assert.Equal("Denied Keyboard", deniedOnly[0].Name);
     Assert.Contains(
         logger.Entries,
-        e => e.Message.Contains("No accessible /dev/input/event* devices", StringComparison.Ordinal));
+        e => e.Message.Contains(
+            "No accessible /dev/input/event* devices",
+            StringComparison.Ordinal));
 
     // Case 2: Mix of accessible and denied devices (triggers SkippedPermissionDeniedDevices).
     logger.Entries.Clear();
@@ -114,47 +116,37 @@ public sealed class LinuxEvdevInputProviderTests {
   [Fact]
   public async Task RunAsyncThrowsWin32ExceptionOnCoreInitFailures() {
     // 1. epoll_create1 fails.
-    {
-      FakeLinuxSyscalls syscalls = new() { EpollCreateError = NativeMethods.ErrnoEperm };
-      LinuxEvdevInputProvider provider = new(null, syscalls, "/nonexistent", "/nonexistent");
-      await Assert.ThrowsAsync<Win32Exception>(
-          () => provider.RunAsync([], static (in InputEvent _) => false, CancellationToken.None));
-    }
+    await AssertCoreInitFailureAsync(
+        syscalls => syscalls.EpollCreateError = NativeMethods.ErrnoEperm);
 
     // 2. eventfd fails (epfd is closed).
-    {
-      FakeLinuxSyscalls syscalls = new() { EventFdError = NativeMethods.ErrnoEperm };
-      LinuxEvdevInputProvider provider = new(null, syscalls, "/nonexistent", "/nonexistent");
-      await Assert.ThrowsAsync<Win32Exception>(
-          () => provider.RunAsync([], static (in InputEvent _) => false, CancellationToken.None));
-      Assert.Contains(syscalls.EpollFd, syscalls.ClosedFds);
-    }
+    await AssertCoreInitFailureAsync(
+        syscalls => syscalls.EventFdError = NativeMethods.ErrnoEperm,
+        syscalls => Assert.Contains(syscalls.EpollFd, syscalls.ClosedFds));
 
     // 3. epoll_ctl(ADD, wakeFd) fails (wakeFd and epfd are closed).
-    {
-      FakeLinuxSyscalls syscalls = new() { EpollAddWakeError = NativeMethods.ErrnoEperm };
-      LinuxEvdevInputProvider provider = new(null, syscalls, "/nonexistent", "/nonexistent");
-      await Assert.ThrowsAsync<Win32Exception>(
-          () => provider.RunAsync([], static (in InputEvent _) => false, CancellationToken.None));
-      Assert.Contains(syscalls.WakeFd, syscalls.ClosedFds);
-      Assert.Contains(syscalls.EpollFd, syscalls.ClosedFds);
-    }
+    await AssertCoreInitFailureAsync(
+        syscalls => syscalls.EpollAddWakeError = NativeMethods.ErrnoEperm,
+        syscalls => {
+          Assert.Contains(syscalls.WakeFd, syscalls.ClosedFds);
+          Assert.Contains(syscalls.EpollFd, syscalls.ClosedFds);
+        });
   }
 
   [Fact]
   public async Task RunAsyncDegradesGracefullyWhenInotifySetupFails() {
     // 1. inotify_init1 fails.
-    await AssertInotifyDegradation(
+    await AssertInotifyDegradationAsync(
         syscalls => syscalls.InotifyInitError = NativeMethods.ErrnoEperm,
         "inotify_init1 failed");
 
     // 2. inotify_add_watch fails.
-    await AssertInotifyDegradation(
+    await AssertInotifyDegradationAsync(
         syscalls => syscalls.InotifyAddWatchError = NativeMethods.ErrnoEacces,
         "inotify_add_watch");
 
     // 3. epoll_ctl(ADD, inotifyFd) fails.
-    await AssertInotifyDegradation(
+    await AssertInotifyDegradationAsync(
         syscalls => syscalls.EpollAddInotifyError = NativeMethods.ErrnoEperm,
         "epoll_ctl(ADD, inotify) failed");
   }
@@ -174,21 +166,21 @@ public sealed class LinuxEvdevInputProviderTests {
     FakeLinuxSyscalls syscalls = new();
     CapturingLogger logger = new();
 
-    // event0: passive keyboard (no swallow rule match).
+    // Event0: passive keyboard (no swallow rule match).
     FakeEvdevNode passiveKbd = new FakeEvdevNode {
       Path = inputDir.Combine("event0"),
       DeviceName = "Passive Keyboard",
     }.SetKeyBit(30); // KeyCode.A
     syscalls.RegisterDevice(passiveKbd);
 
-    // event1: mirrored keyboard (matches swallow rule for KeyCode.B).
+    // Event1: mirrored keyboard (matches swallow rule for KeyCode.B).
     FakeEvdevNode mirroredKbd = new FakeEvdevNode {
       Path = inputDir.Combine("event1"),
       DeviceName = "Mirrored Keyboard",
     }.SetKeyBit(48); // KeyCode.B
     syscalls.RegisterDevice(mirroredKbd);
 
-    // event2: epoll_ctl(ADD) fails -> disposed and logged.
+    // Event2: epoll_ctl(ADD) fails -> disposed and logged.
     FakeEvdevNode epollFailDev = new FakeEvdevNode {
       Path = inputDir.Combine("event2"),
       DeviceName = "Epoll Fail Keyboard",
@@ -196,21 +188,21 @@ public sealed class LinuxEvdevInputProviderTests {
     syscalls.RegisterDevice(epollFailDev);
     syscalls.EpollAddDeviceErrors[epollFailDev.Path] = NativeMethods.ErrnoEperm;
 
-    // event3: permission denied with readable sysfs -> counted.
+    // Event3: permission denied with readable sysfs -> counted.
     syscalls.RegisterDevice(new FakeEvdevNode {
       Path = inputDir.Combine("event3"),
       OpenError = NativeMethods.ErrnoEacces,
     });
     CreateSysfsDevice(sysfsDir, "event3", "Denied Mouse", "17", "1f0000 0 0 0 0");
 
-    // event4: permission denied with virtual sysfs -> ignored.
+    // Event4: permission denied with virtual sysfs -> ignored.
     syscalls.RegisterDevice(new FakeEvdevNode {
       Path = inputDir.Combine("event4"),
       OpenError = NativeMethods.ErrnoEacces,
     });
     CreateSysfsDevice(sysfsDir, "event4", $"{EvdevKeyMap.VirtualDevicePrefix}X", "3", "40000000");
 
-    // event5: non-permission-denied open failure -> ignored.
+    // Event5: non-permission-denied open failure -> ignored.
     syscalls.RegisterDevice(new FakeEvdevNode {
       Path = inputDir.Combine("event5"),
       OpenError = NativeMethods.ErrnoEnoent,
@@ -226,7 +218,8 @@ public sealed class LinuxEvdevInputProviderTests {
     ManualResetEventSlim allBatchesDone = new(false);
 
     // Prepare passiveKbd reads:
-    // Batch 1: EINTR -> valid events (Press A, Repeat A, invalid val 3, unmapped code, EV_SYN) -> EAGAIN.
+    // Batch 1: EINTR -> valid events (Press A, Repeat A, invalid val 3, unmapped code, EV_SYN)
+    // followed by EAGAIN.
     syscalls.EnqueueDeviceReadError(passiveKbd, NativeMethods.ErrnoEintr);
     syscalls.EnqueueDeviceEvents(
         passiveKbd,
@@ -293,7 +286,11 @@ public sealed class LinuxEvdevInputProviderTests {
     await runTask.WaitAsync(TimeSpan.FromSeconds(5));
 
     // Verify passiveKbd events: Press A, Repeat A, synthetic Release A.
-    Assert.Contains(received, e => e.Key == KeyCode.A && e.Type == KeyEventType.Press && e.TimestampMicroseconds == 2_000_100);
+    Assert.Contains(
+        received,
+        e => e.Key == KeyCode.A &&
+            e.Type == KeyEventType.Press &&
+            e.TimestampMicroseconds == 2_000_100);
     Assert.Contains(received, e => e.Key == KeyCode.A && e.Type == KeyEventType.Repeat);
     Assert.Contains(received, e => e.Key == KeyCode.A && e.Type == KeyEventType.Release);
     // Verify mirroredKbd received KeyCode.B and swallowed it (nothing written to uinput).
@@ -452,7 +449,18 @@ public sealed class LinuxEvdevInputProviderTests {
         e => e.Message.Contains("inotify read failed", StringComparison.Ordinal));
   }
 
-  private static async Task AssertInotifyDegradation(
+  private static async Task AssertCoreInitFailureAsync(
+      Action<FakeLinuxSyscalls> configureFailure,
+      Action<FakeLinuxSyscalls>? verifyCleanup = null) {
+    FakeLinuxSyscalls syscalls = new();
+    configureFailure(syscalls);
+    LinuxEvdevInputProvider provider = new(null, syscalls, "/nonexistent", "/nonexistent");
+    await Assert.ThrowsAsync<Win32Exception>(
+        () => provider.RunAsync([], static (in InputEvent _) => false, CancellationToken.None));
+    verifyCleanup?.Invoke(syscalls);
+  }
+
+  private static async Task AssertInotifyDegradationAsync(
       Action<FakeLinuxSyscalls> configureFailure,
       string expectedLogFragment) {
     FakeLinuxSyscalls syscalls = new();

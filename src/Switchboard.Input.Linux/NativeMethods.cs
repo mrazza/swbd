@@ -17,7 +17,7 @@ internal static unsafe partial class NativeMethods {
 
   [StructLayout(LayoutKind.Sequential)]
   public struct InputId {
-    public ushort Bustype;
+    public ushort BusType;
     public ushort Vendor;
     public ushort Product;
     public ushort Version;
@@ -68,6 +68,10 @@ internal static unsafe partial class NativeMethods {
   }
 
   public readonly record struct EpollEventItem(uint Events, ulong Data);
+
+  public delegate int EpollCtlRawDelegate(int epfd, int op, int fd, nint ev);
+
+  public delegate int EpollWaitRawDelegate(int epfd, nint events, int maxEvents, int timeout);
 
   public const int OpenReadOnly = 0;
   public const int OpenWriteOnly = 1;
@@ -168,7 +172,7 @@ internal static unsafe partial class NativeMethods {
       EntryPoint = "open",
       SetLastError = true,
       StringMarshalling = StringMarshalling.Utf8)]
-  public static partial int Open(string pathname, int flags);
+  public static partial int Open(string pathName, int flags);
 
   [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
   public static partial int Close(int fd);
@@ -195,7 +199,7 @@ internal static unsafe partial class NativeMethods {
   public static partial int EpollWaitRaw(
       int epfd,
       void* events,
-      int maxevents,
+      int maxEvents,
       int timeout);
 
   [LibraryImport("libc", EntryPoint = "inotify_init1", SetLastError = true)]
@@ -206,14 +210,10 @@ internal static unsafe partial class NativeMethods {
       EntryPoint = "inotify_add_watch",
       SetLastError = true,
       StringMarshalling = StringMarshalling.Utf8)]
-  public static partial int InotifyAddWatch(int fd, string pathname, uint mask);
+  public static partial int InotifyAddWatch(int fd, string pathName, uint mask);
 
   [LibraryImport("libc", EntryPoint = "eventfd", SetLastError = true)]
-  public static partial int EventFd(uint initval, int flags);
-
-  public delegate int EpollCtlRawDelegate(int epfd, int op, int fd, nint ev);
-
-  public delegate int EpollWaitRawDelegate(int epfd, nint events, int maxevents, int timeout);
+  public static partial int EventFd(uint initVal, int flags);
 
   public static int EpollCtl(int epfd, int op, int fd, uint events, ulong data) =>
       EpollCtl(

@@ -43,9 +43,10 @@ internal sealed unsafe class UinputMirror : IDisposable {
   public static UinputMirror? TryCreate(
       EvdevDevice device,
       ILogger? logger,
-      ILinuxSyscalls syscalls) {
+      ILinuxSyscalls syscalls,
+      int keyReleasePollIntervalMs = _keyReleasePollIntervalMs) {
     ILogger resolvedLogger = logger ?? NullLogger.Instance;
-    if (!WaitForHeldKeysRelease(device.Fd, syscalls)) {
+    if (!WaitForHeldKeysRelease(device.Fd, syscalls, keyReleasePollIntervalMs)) {
       Log.ProceedingWithUinputGrabWhileHeld(resolvedLogger, device.Name);
     }
 
@@ -149,6 +150,18 @@ internal sealed unsafe class UinputMirror : IDisposable {
     _uinputFd = -1;
   }
 
+  internal static int GetUtf8TruncationLength(ReadOnlySpan<byte> utf8, int maxTextBytes) {
+    int length = Math.Min(utf8.Length, maxTextBytes);
+
+    if (utf8.Length > maxTextBytes) {
+      while (length > 0 && (utf8[length] & 0xC0) == 0x80) {
+        length--;
+      }
+    }
+
+    return length;
+  }
+
   private void FlushFrame(
       in NativeMethods.InputEventNative synEvent,
       InputEventHandler onEvent) {
@@ -247,10 +260,13 @@ internal sealed unsafe class UinputMirror : IDisposable {
     }
   }
 
-  private static bool WaitForHeldKeysRelease(int deviceFd, ILinuxSyscalls syscalls) {
+  private static bool WaitForHeldKeysRelease(
+      int deviceFd,
+      ILinuxSyscalls syscalls,
+      int keyReleasePollIntervalMs) {
     const int keyBytes = (NativeMethods.KeyCnt + 7) / 8;
     Span<byte> keyState = stackalloc byte[keyBytes];
-    int maxIterations = _keyReleasePollTimeoutMs / _keyReleasePollIntervalMs;
+    const int maxIterations = _keyReleasePollTimeoutMs / _keyReleasePollIntervalMs;
 
     for (int attempt = 0; attempt <= maxIterations; attempt++) {
       keyState.Clear();
@@ -274,7 +290,7 @@ internal sealed unsafe class UinputMirror : IDisposable {
       }
 
       if (attempt < maxIterations) {
-        syscalls.Sleep(_keyReleasePollIntervalMs);
+        Thread.Sleep(keyReleasePollIntervalMs);
       }
     }
 
@@ -450,18 +466,6 @@ internal sealed unsafe class UinputMirror : IDisposable {
     }
 
     return true;
-  }
-
-  internal static int GetUtf8TruncationLength(ReadOnlySpan<byte> utf8, int maxTextBytes) {
-    int length = Math.Min(utf8.Length, maxTextBytes);
-
-    if (utf8.Length > maxTextBytes) {
-      while (length > 0 && (utf8[length] & 0xC0) == 0x80) {
-        length--;
-      }
-    }
-
-    return length;
   }
 
   private static void WriteTruncatedUtf8Name(string name, byte* dest, int maxBufferBytes) {

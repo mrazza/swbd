@@ -210,7 +210,7 @@ public sealed class NativeMethodsTests {
       _ = syscalls.Close(epfd);
     }
 
-    // 2. Inotify + open/read/FileExists/ReadAllText on temp directory.
+    // 2. Inotify + open/read on temp directory.
     using TempDirectoryScope temp = new("linux-syscalls");
     int inotifyFd = syscalls.InotifyInit1(NativeMethods.InNonBlock | NativeMethods.InCloExec);
     Assert.True(inotifyFd >= 0);
@@ -223,8 +223,6 @@ public sealed class NativeMethodsTests {
 
     string filePath = temp.Combine("sample.txt");
     File.WriteAllText(filePath, "hello");
-    Assert.True(syscalls.FileExists(filePath));
-    Assert.Equal("hello", syscalls.ReadAllText(filePath));
 
     int fd = syscalls.Open(filePath, NativeMethods.OpenReadOnly | NativeMethods.OpenCloExec);
     Assert.True(fd >= 0);
@@ -244,9 +242,6 @@ public sealed class NativeMethodsTests {
 
     Assert.Equal(-1, syscalls.Ioctl(-1, NativeMethods.EviocGrab, (nuint)0));
     Assert.Equal(NativeMethods.ErrnoEbadf, syscalls.GetLastError());
-
-    // 4. Sleep(0) executes immediately.
-    syscalls.Sleep(0);
   }
 
   [Fact]
