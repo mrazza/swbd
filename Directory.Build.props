@@ -6,7 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <WarningsNotAsErrors>$(WarningsNotAsErrors);CS1591</WarningsNotAsErrors>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <Deterministic>true</Deterministic>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
@@ -15,4 +14,20 @@
     <Version>0.1.0</Version>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
   </PropertyGroup>
+
+  <PropertyGroup>
+    <_UseDocAnalyzer>true</_UseDocAnalyzer>
+    <_UseDocAnalyzer Condition="'$(IsTestProject)' == 'true'">false</_UseDocAnalyzer>
+    <_UseDocAnalyzer
+      Condition="$(MSBuildProjectName.EndsWith('.Tests'))">false</_UseDocAnalyzer>
+    <_UseDocAnalyzer
+      Condition="'$(MSBuildProjectName)' == 'Switchboard.Analyzers'">false</_UseDocAnalyzer>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(_UseDocAnalyzer)' == 'true'">
+    <ProjectReference
+      Include="$(MSBuildThisFileDirectory)src/Switchboard.Analyzers/Switchboard.Analyzers.csproj"
+      OutputItemType="Analyzer"
+      ReferenceOutputAssembly="false" />
+  </ItemGroup>
 </Project>
