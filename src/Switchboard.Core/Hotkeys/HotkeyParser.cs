@@ -126,7 +126,7 @@ public static class HotkeyParser {
   /// </summary>
   public static HotkeySpec Parse(string expression) {
     if (!TryParse(expression, out HotkeySpec spec, out string? error)) {
-      throw new FormatException(error ?? $"Invalid hotkey expression '{expression}'.");
+      throw new FormatException(error!);
     }
 
     return spec;

@@ -148,6 +148,8 @@ public sealed class HotkeyParserTests {
   [InlineData("Ctrl+NotAKey")]
   [InlineData("None")]
   [InlineData("Mouse4+M")]
+  [InlineData("999")]
+  [InlineData("-1")]
   public void TryParseRejectsInvalidSyntaxAndGenericModifierFinalTokens(string expression) {
     bool parsed = HotkeyParser.TryParse(expression, out _, out string? error);
 

@@ -18,10 +18,19 @@ public sealed class PluginManager : IAsyncDisposable {
     public PluginLoadContext LoadContext { get; } = loadContext;
   }
 
+  internal static Func<string, string[]> _getDirectories = Directory.GetDirectories;
+  internal static Func<string, string, SearchOption, string[]> _getFiles = Directory.GetFiles;
+
   private readonly ILoggerFactory _loggerFactory;
   private readonly ILogger _hostLogger;
   private readonly Dictionary<string, LoadedPlugin> _loadedPlugins = new(
       StringComparer.OrdinalIgnoreCase);
+
+  internal Func<
+      IEnumerable<string>,
+      string?,
+      ILogger?,
+      IReadOnlyDictionary<string, DiscoveredPlugin>> _discoverPlugins = DiscoverPlugins;
 
   /// <summary>Gets the identifiers of all currently loaded plugins.</summary>
   public IReadOnlyCollection<string> LoadedPluginIds => _loadedPlugins.Keys;
@@ -69,7 +78,7 @@ public sealed class PluginManager : IAsyncDisposable {
 
       string[] subdirs;
       try {
-        subdirs = Directory.GetDirectories(root);
+        subdirs = _getDirectories(root);
       } catch (Exception ex) {
         Log.FailedToEnumeratePluginDir(logger ?? NullLogger.Instance, root, ex.Message);
         continue;
@@ -80,7 +89,7 @@ public sealed class PluginManager : IAsyncDisposable {
       foreach (string subdir in subdirs) {
         string[] dllFiles;
         try {
-          dllFiles = Directory.GetFiles(subdir, "*.dll", SearchOption.TopDirectoryOnly);
+          dllFiles = _getFiles(subdir, "*.dll", SearchOption.TopDirectoryOnly);
         } catch (Exception ex) {
           Log.FailedToEnumerateAssemblies(logger ?? NullLogger.Instance, subdir, ex.Message);
           continue;
@@ -161,7 +170,7 @@ public sealed class PluginManager : IAsyncDisposable {
       return;
     }
 
-    IReadOnlyDictionary<string, DiscoveredPlugin> discovered = DiscoverPlugins(
+    IReadOnlyDictionary<string, DiscoveredPlugin> discovered = _discoverPlugins(
         config.PluginDirectories,
         configDirectory,
         _hostLogger);
@@ -241,10 +250,8 @@ public sealed class PluginManager : IAsyncDisposable {
     _loadedPlugins.Clear();
 
     for (int i = 0; i < entries.Length; i++) {
-      LoadedPlugin? entry = entries[i];
-      if (entry is null) {
-        continue;
-      }
+      LoadedPlugin entry = entries[i]!;
+      entries[i] = null;
 
       try {
         await entry.Plugin.DisposeAsync().ConfigureAwait(false);
@@ -253,7 +260,6 @@ public sealed class PluginManager : IAsyncDisposable {
       }
 
       entry.LoadContext.Unload();
-      entries[i] = null;
     }
 
     CollectUnloadedContexts();
@@ -305,12 +311,12 @@ public sealed class PluginManager : IAsyncDisposable {
         return null;
       }
 
-      if (Activator.CreateInstance(pluginType) is not IHotkeyPlugin instance ||
-          string.IsNullOrWhiteSpace(instance.Id)) {
+      var instance = (IHotkeyPlugin)Activator.CreateInstance(pluginType)!;
+      if (string.IsNullOrWhiteSpace(instance.Id)) {
         return null;
       }
 
-      return new DiscoveredPlugin(instance.Id, dllPath, pluginType.FullName ?? pluginType.Name);
+      return new DiscoveredPlugin(instance.Id, dllPath, pluginType.FullName!);
     } catch (Exception ex) when (ex is BadImageFormatException or FileLoadException
                                      or ReflectionTypeLoadException or MissingMethodException) {
       Log.SkippingAssemblyDuringDiscovery(logger ?? NullLogger.Instance, dllPath, ex.Message);
@@ -326,14 +332,14 @@ public sealed class PluginManager : IAsyncDisposable {
   private static Type? FindPluginType(Assembly assembly) {
     Type[] exportedTypes;
     try {
-      exportedTypes = assembly.GetExportedTypes();
+      exportedTypes = assembly.GetTypes();
     } catch (ReflectionTypeLoadException ex) {
       exportedTypes = ex.Types.Where(t => t is not null).Cast<Type>().ToArray();
     }
 
     Type pluginInterface = typeof(IHotkeyPlugin);
     foreach (Type type in exportedTypes) {
-      if (type.IsAbstract || type.IsInterface || !type.IsPublic) {
+      if (type.IsAbstract || !type.IsPublic) {
         continue;
       }
 

@@ -32,11 +32,14 @@ public sealed class CliParsingTests {
   [InlineData("debug", LogLevel.Debug)]
   [InlineData("dbg", LogLevel.Debug)]
   [InlineData("INFO", LogLevel.Information)]
+  [InlineData("inf", LogLevel.Information)]
   [InlineData("information", LogLevel.Information)]
   [InlineData("warn", LogLevel.Warning)]
   [InlineData("warning", LogLevel.Warning)]
   [InlineData("wrn", LogLevel.Warning)]
   [InlineData("err", LogLevel.Error)]
+  [InlineData("error", LogLevel.Error)]
+  [InlineData("crit", LogLevel.Critical)]
   [InlineData("critical", LogLevel.Critical)]
   [InlineData("none", LogLevel.None)]
   public void RunCommandParsesLogLevelAliases(string token, LogLevel expected) {
@@ -50,17 +53,45 @@ public sealed class CliParsingTests {
   }
 
   [Fact]
-  public void RunCommandRejectsInvalidLogLevel() {
+  public void RunCommandRejectsInvalidLogLevelAndWhitespaceConfig() {
     RootCommand root = Program.BuildRootCommand();
     ParseResult result = root.Parse(["run", "--log-level", "verbose"]);
 
     Assert.NotEmpty(result.Errors);
     Assert.Contains(result.Errors, e => e.Message.Contains("Invalid log level 'verbose'"));
+
+    ParseResult emptyConfig = root.Parse(["run", "--config", "   "]);
+    Assert.NotEmpty(emptyConfig.Errors);
+    Assert.Contains(
+        emptyConfig.Errors,
+        e => e.Message.Contains("Option '--config' cannot be empty."));
+
+    ParseResult missingConfigArg = root.Parse(["run", "--config"]);
+    Assert.NotEmpty(missingConfigArg.Errors);
+
+    ParseResult missingLogLevelArg = root.Parse(["run", "--log-level"]);
+    Assert.NotEmpty(missingLogLevelArg.Errors);
+  }
+
+  [Theory]
+  [InlineData("")]
+  [InlineData("   ")]
+  [InlineData("0")]
+  [InlineData("-1")]
+  [InlineData("999")]
+  [InlineData("verbose")]
+  public void TryParseLogLevelRejectsBlankNumericAndUnknownValues(string value) {
+    Assert.False(Program.TryParseLogLevel(value, out LogLevel level));
+    Assert.Equal(LogLevel.Information, level);
   }
 
   [Fact]
-  public void InspectCommandParsesDeviceFilterAndRejectsWhitespace() {
+  public void InspectCommandParsesDeviceFilterOptionalNullAndRejectsWhitespace() {
     RootCommand root = Program.BuildRootCommand();
+    ParseResult noDevice = root.Parse(["inspect"]);
+    Assert.Empty(noDevice.Errors);
+    Assert.Null(noDevice.GetValue<string?>("--device"));
+
     ParseResult valid = root.Parse(["inspect", "--device", "TestMouse"]);
 
     Assert.Empty(valid.Errors);
@@ -69,6 +100,9 @@ public sealed class CliParsingTests {
 
     ParseResult invalid = root.Parse(["inspect", "--device", "   "]);
     Assert.NotEmpty(invalid.Errors);
+
+    ParseResult missingDeviceArg = root.Parse(["inspect", "--device"]);
+    Assert.NotEmpty(missingDeviceArg.Errors);
   }
 
   [Fact]

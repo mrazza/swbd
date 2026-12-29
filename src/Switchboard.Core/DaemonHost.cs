@@ -18,15 +18,22 @@ public sealed class DaemonHost : IAsyncDisposable {
       string ConfigDirectory,
       TaskCompletionSource AppliedSignal);
 
-  private const int _dispatchChannelCapacity = 256;
-  private static readonly TimeSpan _shutdownFlushTimeout = TimeSpan.FromMilliseconds(1000);
+  private const int _defaultDispatchChannelCapacity = 256;
+  private static readonly TimeSpan _defaultShutdownFlushTimeout = TimeSpan.FromMilliseconds(1000);
 
   private readonly IInputProvider _inputProvider;
   private readonly string _configPath;
   private readonly ILoggerFactory _loggerFactory;
   private readonly ILogger _logger;
   private readonly SemaphoreSlim _reloadSignal = new(0);
+  private readonly Lock _reloadSignalLock = new();
   private readonly Lock _sessionLock = new();
+
+  internal int _dispatchChannelCapacity = _defaultDispatchChannelCapacity;
+  internal TimeSpan _shutdownFlushTimeout = _defaultShutdownFlushTimeout;
+  internal Func<ILoggerFactory, PluginManager> _createPluginManager =
+      static loggerFactory => new PluginManager(loggerFactory);
+  internal Func<Task>? _beforeSessionStartHook;
 
   private CancellationTokenSource? _activeSessionCts;
   private PendingReload? _pendingReload;
@@ -50,14 +57,12 @@ public sealed class DaemonHost : IAsyncDisposable {
   /// Signals the host to validate and apply updated configuration and plugins.
   /// </summary>
   public void RequestReload() {
-    if (_disposed) {
-      return;
-    }
+    lock (_reloadSignalLock) {
+      if (_disposed) {
+        return;
+      }
 
-    try {
       _reloadSignal.Release();
-    } catch (ObjectDisposedException) {
-      // Host is shutting down.
     }
   }
 
@@ -73,6 +78,10 @@ public sealed class DaemonHost : IAsyncDisposable {
 
     try {
       while (!cancellationToken.IsCancellationRequested) {
+        if (_beforeSessionStartHook is not null) {
+          await _beforeSessionStartHook().ConfigureAwait(false);
+        }
+
         PendingReload? preLoadReload = TryTakePendingReload();
         if (preLoadReload is not null) {
           currentConfig = preLoadReload.Config;
@@ -82,7 +91,7 @@ public sealed class DaemonHost : IAsyncDisposable {
           continue;
         }
 
-        var pluginManager = new PluginManager(_loggerFactory);
+        PluginManager pluginManager = _createPluginManager(_loggerFactory);
         try {
           await pluginManager.LoadPluginsAsync(currentConfig, configDirectory, cancellationToken)
               .ConfigureAwait(false);
@@ -158,9 +167,7 @@ public sealed class DaemonHost : IAsyncDisposable {
           // Expected on shutdown or reload.
         } finally {
           lock (_sessionLock) {
-            if (ReferenceEquals(_activeSessionCts, sessionCts)) {
-              _activeSessionCts = null;
-            }
+            _activeSessionCts = null;
           }
 
           engine.ReleaseAllActive(EnqueueAction);
@@ -210,13 +217,16 @@ public sealed class DaemonHost : IAsyncDisposable {
 
   /// <inheritdoc />
   public async ValueTask DisposeAsync() {
-    if (_disposed) {
-      return;
+    lock (_reloadSignalLock) {
+      if (_disposed) {
+        return;
+      }
+
+      _disposed = true;
+      _reloadSignal.Dispose();
     }
 
-    _disposed = true;
     await _inputProvider.DisposeAsync().ConfigureAwait(false);
-    _reloadSignal.Dispose();
   }
 
   private PendingReload? TryTakePendingReload() {
@@ -230,7 +240,7 @@ public sealed class DaemonHost : IAsyncDisposable {
   private (SwitchboardConfig Config, string ConfigDirectory) LoadAndValidateConfig() {
     Log.LoadingConfig(_logger, _configPath);
     SwitchboardConfig config = ConfigLoader.LoadFromFile(_configPath);
-    string configDirectory = Path.GetDirectoryName(_configPath) ?? Environment.CurrentDirectory;
+    string configDirectory = XdgPaths.GetConfigDirectory(_configPath);
 
     IReadOnlySet<string> availablePlugins = PluginManager.DiscoverAvailablePluginIds(
         config,
@@ -268,7 +278,7 @@ public sealed class DaemonHost : IAsyncDisposable {
       string configDirectory;
       try {
         candidateConfig = ConfigLoader.LoadFromFile(_configPath);
-        configDirectory = Path.GetDirectoryName(_configPath) ?? Environment.CurrentDirectory;
+        configDirectory = XdgPaths.GetConfigDirectory(_configPath);
 
         IReadOnlySet<string> availablePlugins = PluginManager.DiscoverAvailablePluginIds(
             candidateConfig,
@@ -294,19 +304,10 @@ public sealed class DaemonHost : IAsyncDisposable {
       }
 
       TaskCompletionSource appliedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
-      CancellationTokenSource? sessionToCancel;
 
       lock (_sessionLock) {
         _pendingReload = new PendingReload(candidateConfig, configDirectory, appliedSignal);
-        sessionToCancel = _activeSessionCts;
-      }
-
-      if (sessionToCancel is not null) {
-        try {
-          await sessionToCancel.CancelAsync().ConfigureAwait(false);
-        } catch (ObjectDisposedException) {
-          // Session already completed and is transitioning.
-        }
+        _activeSessionCts?.Cancel();
       }
 
       await appliedSignal.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -318,30 +319,29 @@ public sealed class DaemonHost : IAsyncDisposable {
       ConcurrentQueue<DispatchedAction> priorityReleaseQueue,
       PluginManager pluginManager) {
     while (true) {
-      while (priorityReleaseQueue.TryDequeue(out DispatchedAction? priorityAction)) {
-        await DispatchSingleAsync(priorityAction, pluginManager).ConfigureAwait(false);
-      }
+      await DrainPriorityQueueAsync(priorityReleaseQueue, pluginManager).ConfigureAwait(false);
 
       bool hasMore = await channel.Reader.WaitToReadAsync().ConfigureAwait(false);
-      while (priorityReleaseQueue.TryDequeue(out DispatchedAction? priorityAction)) {
-        await DispatchSingleAsync(priorityAction, pluginManager).ConfigureAwait(false);
-      }
+      await DrainPriorityQueueAsync(priorityReleaseQueue, pluginManager).ConfigureAwait(false);
 
       if (!hasMore) {
         break;
       }
 
       while (channel.Reader.TryRead(out DispatchedAction? action)) {
-        while (priorityReleaseQueue.TryDequeue(out DispatchedAction? priorityAction)) {
-          await DispatchSingleAsync(priorityAction, pluginManager).ConfigureAwait(false);
-        }
-
+        await DrainPriorityQueueAsync(priorityReleaseQueue, pluginManager).ConfigureAwait(false);
         await DispatchSingleAsync(action, pluginManager).ConfigureAwait(false);
       }
     }
 
-    while (priorityReleaseQueue.TryDequeue(out DispatchedAction? trailingPriority)) {
-      await DispatchSingleAsync(trailingPriority, pluginManager).ConfigureAwait(false);
+    await DrainPriorityQueueAsync(priorityReleaseQueue, pluginManager).ConfigureAwait(false);
+  }
+
+  private async Task DrainPriorityQueueAsync(
+      ConcurrentQueue<DispatchedAction> priorityReleaseQueue,
+      PluginManager pluginManager) {
+    while (priorityReleaseQueue.TryDequeue(out DispatchedAction? priorityAction)) {
+      await DispatchSingleAsync(priorityAction, pluginManager).ConfigureAwait(false);
     }
   }
 
