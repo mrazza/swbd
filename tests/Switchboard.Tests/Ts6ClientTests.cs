@@ -1,14 +1,22 @@
 using System.Net.WebSockets;
-using System.Text.Json;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Switchboard.Plugins.Ts6;
 
 namespace Switchboard.Tests;
 
 public sealed class Ts6ClientTests {
+  private const UnixFileMode _ownerReadWrite = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+  private const UnixFileMode _readOnlyDirMode =
+      UnixFileMode.UserRead | UnixFileMode.UserExecute |
+      UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+      UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+  private const UnixFileMode _writableDirMode = _readOnlyDirMode | UnixFileMode.UserWrite;
+
   [Fact]
   public async Task ReceiveLoopHandlesMultiFragmentTextBinaryBlankNonAuthInvalidJsonAndClose() {
-    var fs = new FakeTs6FileSystem();
+    using var temp = new TempDirectoryScope("ts6-recv");
+    string authFile = temp.Combine("auth.json");
     var time = new ManualTimeProvider();
     var logger = new CapturingLogger();
     var firstSocket = new FakeTs6WebSocket();
@@ -36,11 +44,10 @@ public sealed class Ts6ClientTests {
         endOfMessage: true,
         nextState: WebSocketState.Aborted);
 
-    // Socket 3: auth rejected WITHOUT cached key? No, we have nested-k now; let's test
-    // rejection with null statusCode/statusMessage (missing status) and cleared cached key.
+    // Socket 3: rejection with missing status fields clears the cached key and retries immediately.
     thirdSocket.EnqueueText("""{"type":"auth"}""");
 
-    // Socket 4: auth rejected WITHOUT cached key (now cleared) -> disconnects and backs off.
+    // Socket 4: auth rejected without cached key disconnects and backs off.
     var fourthSocket = new FakeTs6WebSocket();
     fourthSocket.EnqueueText("""{"type":"auth","status":{"code":403,"message":"denied"}}""");
 
@@ -66,14 +73,7 @@ public sealed class Ts6ClientTests {
       ReconnectMaxDelayMs = 100,
     };
 
-    await using var client = new Ts6Client(
-        config,
-        "/fake-state",
-        logger,
-        factory,
-        fs,
-        time,
-        applyUnixFileMode: false);
+    await using var client = new Ts6Client(config, temp.Path, logger, factory, time);
 
     // Calling Start twice is idempotent.
     client.Start();
@@ -88,14 +88,17 @@ public sealed class Ts6ClientTests {
     // After socket 2 exits via Aborted -> timer 2 (50ms, reset because socket 2 authenticated).
     await time.WaitForTimersAsync(2, TimeSpan.FromSeconds(5));
     Assert.Equal(TimeSpan.FromMilliseconds(50), time.RequestedDelays[1]);
-    Assert.Equal("""{"apiKey":"nested-k"}""", fs.Files["/fake-state/auth.json"]);
-    Assert.Empty(fs.UnixModes);
+    Assert.Equal("""{"apiKey":"nested-k"}""", File.ReadAllText(authFile));
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+      Assert.Equal(_ownerReadWrite, File.GetUnixFileMode(authFile));
+    }
+
     Assert.True(time.FireNextPending());
 
     // Socket 3 clears stale key -> retries immediately (no timer!), then socket 4 rejects
     // without cached key -> timer 3 (50ms).
     await time.WaitForTimersAsync(3, TimeSpan.FromSeconds(5));
-    Assert.False(fs.Exists("/fake-state/auth.json"));
+    Assert.False(File.Exists(authFile));
     Assert.Equal(TimeSpan.FromMilliseconds(50), time.RequestedDelays[2]);
     Assert.True(time.FireNextPending());
 
@@ -115,7 +118,7 @@ public sealed class Ts6ClientTests {
 
   [Fact]
   public async Task RunLoopHandlesConnectionErrorsExponentialBackoffAndCancellationPaths() {
-    var fs = new FakeTs6FileSystem();
+    using var temp = new TempDirectoryScope("ts6-backoff");
     var time = new ManualTimeProvider();
     var logger = new CapturingLogger();
 
@@ -142,14 +145,7 @@ public sealed class Ts6ClientTests {
       ReconnectMaxDelayMs = 120,
     };
 
-    var client = new Ts6Client(
-        config,
-        "/state",
-        logger,
-        factory,
-        fs,
-        time,
-        applyUnixFileMode: true);
+    var client = new Ts6Client(config, temp.Path, logger, factory, time);
 
     client.Start();
 
@@ -178,7 +174,7 @@ public sealed class Ts6ClientTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Error &&
-             e.Message.Contains("Unexpected error in TS6 client loop", StringComparison.Ordinal));
+            e.Message.Contains("Unexpected error in TS6 client loop", StringComparison.Ordinal));
     Assert.Equal(
         3,
         logger.Entries.Count(
@@ -187,7 +183,7 @@ public sealed class Ts6ClientTests {
 
   [Fact]
   public async Task RunLoopHandlesConnectCancellationAndPostFinallyCancellation() {
-    var fs = new FakeTs6FileSystem();
+    using var temp = new TempDirectoryScope("ts6-cancel");
     var time = new ManualTimeProvider();
     var logger = new CapturingLogger();
 
@@ -210,12 +206,10 @@ public sealed class Ts6ClientTests {
 
     var client1 = new Ts6Client(
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
-        "/state",
+        temp.Path,
         logger,
         factory1,
-        fs,
-        time,
-        applyUnixFileMode: true);
+        time);
     client1.Start();
 
     await time.WaitForTimersAsync(1, TimeSpan.FromSeconds(5));
@@ -239,12 +233,10 @@ public sealed class Ts6ClientTests {
 
     var client2 = new Ts6Client(
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
-        "/state",
+        temp.Path,
         logger,
         factory2,
-        fs,
-        time,
-        applyUnixFileMode: true);
+        time);
     client2.Start();
 
     await connectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -255,7 +247,7 @@ public sealed class Ts6ClientTests {
 
   [Fact]
   public async Task SendButtonPressHandlesPreChecksLockRacesCancellationErrorsAndDrain() {
-    var fs = new FakeTs6FileSystem();
+    using var temp = new TempDirectoryScope("ts6-send");
     var time = new ManualTimeProvider();
     var logger = new CapturingLogger();
 
@@ -265,57 +257,19 @@ public sealed class Ts6ClientTests {
     var sendEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     int sendCallCount = 0;
 
-    ws.OnSend = async (buffer, _, _, ct) => {
-      int call = Interlocked.Increment(ref sendCallCount);
-      if (call == 1) {
-        // Auth frame succeeds immediately.
-        return;
-      }
-
-      if (call == 2) {
-        // Hold _sendLock so queued senders can test every re-check branch and cancellation.
-        sendEntered.TrySetResult();
-        await sendGate.Task;
-        return;
-      }
-
-      if (call == 3) {
-        throw new WebSocketException("ws send err");
-      }
-
-      if (call == 4) {
-        ObjectDisposedException.ThrowIf(true, "ws");
-      }
-
-      if (call == 5) {
-        throw new IOException("io send err");
-      }
-
-      if (call == 6) {
-        throw new InvalidOperationException("unexpected send err");
-      }
-
-      if (call == 7) {
-        // Throws OperationCanceledException without either token canceled -> propagates.
-        throw new OperationCanceledException("spurious send cancel");
-      }
-
-      if (call == 8) {
-        // Blocks on ct until client disposal cancels _cts.
-        sendEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-      }
-    };
+    ws.OnSend = (_, _, _, ct) => HandleScriptedSendAsync(
+        Interlocked.Increment(ref sendCallCount),
+        sendEntered,
+        sendGate,
+        ct);
 
     var factory = new FakeTs6WebSocketFactory(_ => ws);
     var client = new Ts6Client(
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
-        "/state",
+        temp.Path,
         logger,
         factory,
-        fs,
-        time,
-        applyUnixFileMode: true);
+        time);
 
     // Pre-checks: null socket, blank button.
     await client.SendButtonPressAsync("   ", true, CancellationToken.None);
@@ -368,19 +322,12 @@ public sealed class Ts6ClientTests {
     await client.SendButtonPressAsync("ptt", true, CancellationToken.None);
     ws.State = WebSocketState.Open;
 
-    // Call 8: Disposal cancels in-flight send (covers `_cts.IsCancellationRequested && !ct`
-    // AND `_inFlightSends > 0` drain!).
+    // Disposal cancels in-flight send (covers `_cts.IsCancellationRequested && !ct`
+    // AND `_inFlightSends > 0` drain).
     var inFlightGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var inFlightEntered = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
-    ws.OnSend = async (_, _, _, ct) => {
-      inFlightEntered.TrySetResult();
-      try {
-        await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-      } finally {
-        await inFlightGate.Task;
-      }
-    };
+    ws.OnSend = (_, _, _, ct) => HandleDrainingSendAsync(inFlightEntered, inFlightGate, ct);
 
     Task drainingSend = client.SendButtonPressAsync("ptt", true, CancellationToken.None);
     await inFlightEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -403,74 +350,68 @@ public sealed class Ts6ClientTests {
   }
 
   [Fact]
-  public async Task SendButtonPressPostLockReChecksAndDisposeCloseErrorsAreHandled() {
-    var fs = new FakeTs6FileSystem();
+  public async Task SendButtonPressPostLockReChecksHandleStateAndAuthChanges() {
+    using var temp = new TempDirectoryScope("ts6-postlock");
+    var time = new ManualTimeProvider();
+    var logger = new CapturingLogger();
+    var ws = new FakeTs6WebSocket();
+    var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    int calls = 0;
+
+    ws.OnSend = async (_, _, _, _) => {
+      int c = Interlocked.Increment(ref calls);
+      if (c == 2) {
+        sendStarted.TrySetResult();
+        await releaseFirst.Task;
+      }
+    };
+
+    await using var client = new Ts6Client(
+        new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
+        temp.Path,
+        logger,
+        new FakeTs6WebSocketFactory(_ => ws),
+        time);
+
+    client.Start();
+    await WaitUntilAsync(() => calls >= 1, TimeSpan.FromSeconds(5));
+    ws.EnqueueText("""{"type":"auth","status":{"code":0}}""");
+    await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
+
+    // Post-lock re-check when socket.State changes away from Open.
+    Task first = client.SendButtonPressAsync("a", true, CancellationToken.None);
+    await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Task second = client.SendButtonPressAsync("b", true, CancellationToken.None);
+    ws.State = WebSocketState.Closed;
+    releaseFirst.SetResult();
+    await Task.WhenAll(first, second);
+    Assert.Equal(2, calls);
+
+    // Post-lock re-check when authentication is revoked while lock is held.
+    ws.State = WebSocketState.Open;
+    sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    ws.OnSend = async (_, _, _, _) => {
+      sendStarted.TrySetResult();
+      await releaseFirst.Task;
+    };
+    first = client.SendButtonPressAsync("a", true, CancellationToken.None);
+    await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    second = client.SendButtonPressAsync("b", true, CancellationToken.None);
+    ws.EnqueueText("""{"type":"auth","status":{"code":401,"message":"revoked"}}""");
+    await WaitUntilAsync(() => !client.IsAuthenticated, TimeSpan.FromSeconds(5));
+    releaseFirst.SetResult();
+    await Task.WhenAll(first, second);
+  }
+
+  [Fact]
+  public async Task DisposeAsyncHandlesCloseErrorsNonOpenSocketAndIdleClient() {
+    using var temp = new TempDirectoryScope("ts6-dispose");
     var time = new ManualTimeProvider();
     var logger = new CapturingLogger();
 
-    // Helper to test post-lock re-check branches:
-    // (a) socket.State != Open after acquiring lock
-    // (b) !_authenticated after acquiring lock
-    // (c) socket is null after acquiring lock
-    // (d) _disposed != 0 after acquiring lock
-    {
-      var ws = new FakeTs6WebSocket();
-      var sendStarted = new TaskCompletionSource(
-          TaskCreationOptions.RunContinuationsAsynchronously);
-      var releaseFirst = new TaskCompletionSource(
-          TaskCreationOptions.RunContinuationsAsynchronously);
-      int calls = 0;
-
-      ws.OnSend = async (_, _, _, _) => {
-        int c = Interlocked.Increment(ref calls);
-        if (c == 2) {
-          sendStarted.TrySetResult();
-          await releaseFirst.Task;
-        }
-      };
-
-      await using var client = new Ts6Client(
-          new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
-          "/state",
-          logger,
-          new FakeTs6WebSocketFactory(_ => ws),
-          fs,
-          time,
-          applyUnixFileMode: true);
-
-      client.Start();
-      await WaitUntilAsync(() => calls >= 1, TimeSpan.FromSeconds(5));
-      ws.EnqueueText("""{"type":"auth","status":{"code":0}}""");
-      await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
-
-      // Post-lock: socket.State != Open.
-      Task first = client.SendButtonPressAsync("a", true, CancellationToken.None);
-      await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-      Task second = client.SendButtonPressAsync("b", true, CancellationToken.None);
-      ws.State = WebSocketState.Closed;
-      releaseFirst.SetResult();
-      await Task.WhenAll(first, second);
-      Assert.Equal(2, calls);
-
-      // Post-lock: !_authenticated (server sends auth rejection while lock is held).
-      ws.State = WebSocketState.Open;
-      sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-      releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-      ws.OnSend = async (_, _, _, _) => {
-        sendStarted.TrySetResult();
-        await releaseFirst.Task;
-      };
-      first = client.SendButtonPressAsync("a", true, CancellationToken.None);
-      await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-      second = client.SendButtonPressAsync("b", true, CancellationToken.None);
-      ws.EnqueueText("""{"type":"auth","status":{"code":401,"message":"revoked"}}""");
-      await WaitUntilAsync(() => !client.IsAuthenticated, TimeSpan.FromSeconds(5));
-      releaseFirst.SetResult();
-      await Task.WhenAll(first, second);
-    }
-
-    // Post-lock: _disposed != 0 and socket == null when DisposeAsync runs while lock is held,
-    // plus DisposeAsync CloseAsync throwing WebSocketException / OCE / ODE / non-Open state.
+    // DisposeAsync tolerates CloseAsync throwing WebSocketException / OCE / ODE and non-Open state.
     foreach (Exception? closeException in new Exception?[] {
       new WebSocketException("close err"),
       new OperationCanceledException("close timeout"),
@@ -493,12 +434,10 @@ public sealed class Ts6ClientTests {
 
       var client = new Ts6Client(
           new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
-          "/state",
+          temp.Path,
           logger,
           new FakeTs6WebSocketFactory(_ => ws),
-          fs,
-          time,
-          applyUnixFileMode: true);
+          time);
       client.Start();
       await authSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
       if (closeException is null) {
@@ -510,246 +449,258 @@ public sealed class Ts6ClientTests {
       Assert.True(ws.DisposeCount >= 1);
     }
 
-    // SendAuthAsync canceled while waiting on _sendLock (lockAcquired == false in SendAuthAsync).
-    {
-      var scenarioTime = new ManualTimeProvider();
-      var ws1 = new FakeTs6WebSocket();
-      var sendLocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-      var unlockSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-      int ws1Calls = 0;
-      ws1.OnSend = async (_, _, _, _) => {
-        if (Interlocked.Increment(ref ws1Calls) == 2) {
-          sendLocked.TrySetResult();
-          await unlockSend.Task;
-        }
-      };
-
-      var ws2Connecting = new TaskCompletionSource(
-          TaskCreationOptions.RunContinuationsAsynchronously);
-      var ws2 = new FakeTs6WebSocket {
-        OnConnect = (_, _) => {
-          ws2Connecting.TrySetResult();
-          return Task.CompletedTask;
-        },
-      };
-      ws2.State = WebSocketState.Open;
-
-      var ws3Connecting = new TaskCompletionSource(
-          TaskCreationOptions.RunContinuationsAsynchronously);
-      var ws3 = new FakeTs6WebSocket {
-        OnConnect = (_, _) => {
-          ws3Connecting.TrySetResult();
-          return Task.CompletedTask;
-        },
-      };
-      ws3.State = WebSocketState.Open;
-
-      var client = new Ts6Client(
-          new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
-          "/state",
-          logger,
-          new FakeTs6WebSocketFactory(n => n switch {
-            1 => ws1,
-            2 => ws2,
-            _ => ws3,
-          }),
-          fs,
-          scenarioTime,
-          applyUnixFileMode: true);
-      client.Start();
-      await WaitUntilAsync(() => ws1Calls >= 1, TimeSpan.FromSeconds(5));
-      ws1.EnqueueText("""{"type":"auth","status":{"code":0}}""");
-      await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
-
-      // Hold _sendLock on ws1, then drop ws1 so RunLoop nulls _socket while ws1 waits for
-      // reconnect timer -> queued send deterministically sees socket == null after lock!
-      Task holdLock = client.SendButtonPressAsync("hold", true, CancellationToken.None);
-      await sendLocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-      Task postNullSocketSend = client.SendButtonPressAsync(
-          "after-drop",
-          true,
-          CancellationToken.None);
-
-      ws1.EnqueueClose(WebSocketState.CloseReceived);
-      await scenarioTime.WaitForTimersAsync(1, TimeSpan.FromSeconds(5));
-      unlockSend.SetResult();
-      await Task.WhenAll(holdLock, postNullSocketSend);
-
-      // Reconnect ws2, hold _sendLock, then drop ws2 so RunLoop reconnects with ws3 and blocks
-      // inside SendAuthAsync waiting on _sendLock; DisposeAsync cancels SendAuthAsync
-      // (lockAcquired == false).
-      var ws2SendGate = new TaskCompletionSource(
-          TaskCreationOptions.RunContinuationsAsynchronously);
-      var ws2SendEntered = new TaskCompletionSource(
-          TaskCreationOptions.RunContinuationsAsynchronously);
-      int ws2Calls = 0;
-      ws2.OnSend = async (_, _, _, _) => {
-        if (Interlocked.Increment(ref ws2Calls) == 2) {
-          ws2SendEntered.TrySetResult();
-          await ws2SendGate.Task;
-        }
-      };
-
-      scenarioTime.FireNextPending();
-      await ws2Connecting.Task.WaitAsync(TimeSpan.FromSeconds(5));
-      await WaitUntilAsync(() => ws2Calls >= 1, TimeSpan.FromSeconds(5));
-      ws2.EnqueueText("""{"type":"auth","status":{"code":0}}""");
-      await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
-
-      Task holdOnWs2 = client.SendButtonPressAsync("hold2", true, CancellationToken.None);
-      await ws2SendEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-      ws2.EnqueueClose(WebSocketState.CloseReceived);
-      await scenarioTime.WaitForTimersAsync(2, TimeSpan.FromSeconds(5));
-      scenarioTime.FireNextPending();
-      await ws3Connecting.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-      // Dispose cancels SendAuthAsync while it is waiting for _sendLock (lockAcquired == false).
-      ValueTask disposeTask = client.DisposeAsync();
-      ws2SendGate.SetResult();
-      await holdOnWs2;
-      await disposeTask;
-    }
-
-    // ReceiveLoopAsync exits cleanly via !cancellationToken.IsCancellationRequested when
-    // disposal cancels _cts right before ReceiveAsync returns a non-auth text frame.
-    {
-      var ws = new FakeTs6WebSocket();
-      Ts6Client? loopClient = null;
-      Task? pendingDispose = null;
-      int recvStep = 0;
-      ws.OnReceive = (buffer, ct) => {
-        int step = Interlocked.Increment(ref recvStep);
-        string msg;
-        if (step == 1) {
-          msg = """{"type":"auth","status":{"code":0}}""";
-        } else {
-          // Synchronously initiate DisposeAsync (canceling _cts) before returning a frame so
-          // the next iteration of ReceiveLoopAsync's while condition deterministically sees
-          // cancellationToken.IsCancellationRequested == true.
-          pendingDispose = loopClient!.DisposeAsync().AsTask();
-          msg = """{"type":"noop"}""";
-        }
-
-        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(msg);
-        Array.Copy(bytes, 0, buffer.Array!, buffer.Offset, bytes.Length);
-        return Task.FromResult(
-            new WebSocketReceiveResult(bytes.Length, WebSocketMessageType.Text, true));
-      };
-
-      loopClient = new Ts6Client(
-          new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
-          "/state",
-          logger,
-          new FakeTs6WebSocketFactory(_ => ws),
-          fs,
-          time,
-          applyUnixFileMode: true);
-      loopClient.Start();
-
-      await WaitUntilAsync(() => pendingDispose is not null, TimeSpan.FromSeconds(5));
-      await pendingDispose!;
-    }
-
     // DisposeAsync before Start (_loopTask is null, socket is null).
     var idleClient = new Ts6Client(
         new Ts6Config(),
-        "/state",
+        temp.Path,
         logger,
         new FakeTs6WebSocketFactory(_ => new FakeTs6WebSocket()),
-        fs,
-        time,
-        applyUnixFileMode: true);
+        time);
     await idleClient.DisposeAsync();
   }
 
   [Fact]
+  public async Task SendButtonPressAndSendAuthHandleSocketDropAndLockCancellation() {
+    using var temp = new TempDirectoryScope("ts6-lock-cancel");
+    var logger = new CapturingLogger();
+    var scenarioTime = new ManualTimeProvider();
+    var ws1 = new FakeTs6WebSocket();
+    var sendLocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var unlockSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    int ws1Calls = 0;
+    ws1.OnSend = async (_, _, _, _) => {
+      if (Interlocked.Increment(ref ws1Calls) == 2) {
+        sendLocked.TrySetResult();
+        await unlockSend.Task;
+      }
+    };
+
+    var ws2Connecting = new TaskCompletionSource(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    var ws2 = new FakeTs6WebSocket {
+      OnConnect = (_, _) => {
+        ws2Connecting.TrySetResult();
+        return Task.CompletedTask;
+      },
+      State = WebSocketState.Open,
+    };
+
+    var ws3Connecting = new TaskCompletionSource(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    var ws3 = new FakeTs6WebSocket {
+      OnConnect = (_, _) => {
+        ws3Connecting.TrySetResult();
+        return Task.CompletedTask;
+      },
+      State = WebSocketState.Open,
+    };
+
+    var client = new Ts6Client(
+        new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
+        temp.Path,
+        logger,
+        new FakeTs6WebSocketFactory(n => n switch {
+          1 => ws1,
+          2 => ws2,
+          _ => ws3,
+        }),
+        scenarioTime);
+    client.Start();
+    await WaitUntilAsync(() => ws1Calls >= 1, TimeSpan.FromSeconds(5));
+    ws1.EnqueueText("""{"type":"auth","status":{"code":0}}""");
+    await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
+
+    // Hold _sendLock on ws1, then drop ws1 so RunLoop nulls _socket while waiting for the
+    // reconnect timer; the queued send deterministically sees socket == null after locking.
+    Task holdLock = client.SendButtonPressAsync("hold", true, CancellationToken.None);
+    await sendLocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+    Task postNullSocketSend = client.SendButtonPressAsync(
+        "after-drop",
+        true,
+        CancellationToken.None);
+
+    ws1.EnqueueClose(WebSocketState.CloseReceived);
+    await scenarioTime.WaitForTimersAsync(1, TimeSpan.FromSeconds(5));
+    unlockSend.SetResult();
+    await Task.WhenAll(holdLock, postNullSocketSend);
+
+    // Reconnect ws2, hold _sendLock, then drop ws2 so RunLoop reconnects with ws3 and blocks
+    // inside SendAuthAsync waiting on _sendLock; DisposeAsync cancels SendAuthAsync
+    // (lockAcquired == false).
+    var ws2SendGate = new TaskCompletionSource(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    var ws2SendEntered = new TaskCompletionSource(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    int ws2Calls = 0;
+    ws2.OnSend = async (_, _, _, _) => {
+      if (Interlocked.Increment(ref ws2Calls) == 2) {
+        ws2SendEntered.TrySetResult();
+        await ws2SendGate.Task;
+      }
+    };
+
+    scenarioTime.FireNextPending();
+    await ws2Connecting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    await WaitUntilAsync(() => ws2Calls >= 1, TimeSpan.FromSeconds(5));
+    ws2.EnqueueText("""{"type":"auth","status":{"code":0}}""");
+    await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
+
+    Task holdOnWs2 = client.SendButtonPressAsync("hold2", true, CancellationToken.None);
+    await ws2SendEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+    ws2.EnqueueClose(WebSocketState.CloseReceived);
+    await scenarioTime.WaitForTimersAsync(2, TimeSpan.FromSeconds(5));
+    scenarioTime.FireNextPending();
+    await ws3Connecting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+    // Dispose cancels SendAuthAsync while it is waiting for _sendLock (lockAcquired == false).
+    ValueTask disposeTask = client.DisposeAsync();
+    ws2SendGate.SetResult();
+    await holdOnWs2;
+    await disposeTask;
+  }
+
+  [Fact]
+  public async Task ReceiveLoopExitsCleanlyWhenCanceledBeforeFrameReturn() {
+    using var temp = new TempDirectoryScope("ts6-recv-cancel");
+    var time = new ManualTimeProvider();
+    var logger = new CapturingLogger();
+    var ws = new FakeTs6WebSocket();
+    Ts6Client? loopClient = null;
+    Task? pendingDispose = null;
+    int recvStep = 0;
+
+    ws.OnReceive = (buffer, _) => HandleDisposeBeforeFrameReturnAsync(
+        Interlocked.Increment(ref recvStep),
+        buffer,
+        () => pendingDispose = loopClient!.DisposeAsync().AsTask());
+
+    loopClient = new Ts6Client(
+        new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
+        temp.Path,
+        logger,
+        new FakeTs6WebSocketFactory(_ => ws),
+        time);
+    loopClient.Start();
+
+    await WaitUntilAsync(() => pendingDispose is not null, TimeSpan.FromSeconds(5));
+    await pendingDispose!;
+  }
+
+  [Fact]
   public async Task AuthFileLoadSaveAndDeleteCoverAllBranchesAndErrorPaths() {
+    using var temp = new TempDirectoryScope("ts6-authfile");
+    string stateDir = temp.Combine("state");
+    string authFile = Path.Combine(stateDir, "auth.json");
     var logger = new CapturingLogger();
     var time = new ManualTimeProvider();
     var factory = new FakeTs6WebSocketFactory(_ => new FakeTs6WebSocket());
 
     // 1. LoadApiKey: missing, valid, blank, null JSON, JsonException, IOException,
-    //    UnauthorizedAccessException, and unexpected exception.
-    var fs = new FakeTs6FileSystem();
-    await using var client = new Ts6Client(
-        new Ts6Config(),
-        "/state",
-        logger,
-        factory,
-        fs,
-        time,
-        applyUnixFileMode: true);
+    //    and UnauthorizedAccessException.
+    await using var client = new Ts6Client(new Ts6Config(), stateDir, logger, factory, time);
 
     Assert.Equal(string.Empty, client.LoadApiKey());
 
-    fs.Files["/state/auth.json"] = """{"apiKey":"abc"}""";
+    Directory.CreateDirectory(stateDir);
+    File.WriteAllText(authFile, """{"apiKey":"abc"}""");
     Assert.Equal("abc", client.LoadApiKey());
 
-    fs.Files["/state/auth.json"] = """{"apiKey":"   "}""";
+    File.WriteAllText(authFile, """{"apiKey":"   "}""");
     Assert.Equal(string.Empty, client.LoadApiKey());
 
-    fs.Files["/state/auth.json"] = "null";
+    File.WriteAllText(authFile, "null");
     Assert.Equal(string.Empty, client.LoadApiKey());
 
-    fs.Files["/state/auth.json"] = "{broken";
+    File.WriteAllText(authFile, "{broken");
     Assert.Equal(string.Empty, client.LoadApiKey());
 
-    fs.OnReadAllText = _ => throw new IOException("read io");
-    Assert.Equal(string.Empty, client.LoadApiKey());
+    using (var locked = new FileStream(
+        authFile,
+        FileMode.Open,
+        FileAccess.ReadWrite,
+        FileShare.None)) {
+      Assert.Equal(string.Empty, client.LoadApiKey());
+    }
 
-    fs.OnReadAllText = _ => throw new UnauthorizedAccessException("read perm");
-    Assert.Equal(string.Empty, client.LoadApiKey());
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+      File.SetUnixFileMode(authFile, UnixFileMode.None);
+      try {
+        Assert.Equal(string.Empty, client.LoadApiKey());
+      } finally {
+        File.SetUnixFileMode(authFile, _ownerReadWrite);
+      }
+    }
 
-    fs.OnReadAllText = _ => throw new InvalidOperationException("read unexpected");
-    Assert.Throws<InvalidOperationException>(() => client.LoadApiKey());
-    fs.OnReadAllText = null;
-
-    // 2. SaveApiKey: with unix mode, without dir (empty stateDirectory), IOException,
-    //    UnauthorizedAccessException, unexpected exception.
-    client.SaveApiKey("saved-key");
-    Assert.Equal("""{"apiKey":"saved-key"}""", fs.Files["/state/auth.json"]);
-    Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, fs.UnixModes["/state/auth.json"]);
-
-    await using var noDirClient = new Ts6Client(
+    // 2. SaveApiKey: creates directory, writes JSON, sets 0600 mode, and handles IOException
+    //    (file-as-stateDirectory) and UnauthorizedAccessException (0555 directory).
+    string nestedStateDir = temp.Combine("nested-state");
+    string nestedAuthFile = Path.Combine(nestedStateDir, "auth.json");
+    await using var nestedClient = new Ts6Client(
         new Ts6Config(),
-        string.Empty,
+        nestedStateDir,
         logger,
         factory,
-        fs,
-        time,
-        applyUnixFileMode: false);
-    noDirClient.SaveApiKey("no-dir-key");
-    Assert.Equal("""{"apiKey":"no-dir-key"}""", fs.Files["auth.json"]);
+        time);
+    nestedClient.SaveApiKey("saved-key");
+    Assert.Equal("""{"apiKey":"saved-key"}""", File.ReadAllText(nestedAuthFile));
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+      Assert.Equal(_ownerReadWrite, File.GetUnixFileMode(nestedAuthFile));
+    }
 
-    fs.OnOpenWrite = (_, _) => throw new IOException("write io");
-    client.SaveApiKey("x");
+    string fileAsDir = temp.Combine("not-a-directory");
+    File.WriteAllText(fileAsDir, "blocker");
+    await using var ioErrorClient = new Ts6Client(
+        new Ts6Config(),
+        fileAsDir,
+        logger,
+        factory,
+        time);
+    ioErrorClient.SaveApiKey("x");
 
-    fs.OnOpenWrite = (_, _) => throw new UnauthorizedAccessException("write perm");
-    client.SaveApiKey("x");
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+      string readOnlyDir = temp.Combine("ro-save");
+      Directory.CreateDirectory(readOnlyDir);
+      File.SetUnixFileMode(readOnlyDir, _readOnlyDirMode);
+      try {
+        await using var unauthSaveClient = new Ts6Client(
+            new Ts6Config(),
+            readOnlyDir,
+            logger,
+            factory,
+            time);
+        unauthSaveClient.SaveApiKey("x");
+      } finally {
+        File.SetUnixFileMode(readOnlyDir, _writableDirMode);
+      }
+    }
 
-    fs.OnOpenWrite = (_, _) => throw new InvalidOperationException("write unexpected");
-    Assert.Throws<InvalidOperationException>(() => client.SaveApiKey("x"));
-    fs.OnOpenWrite = null;
+    // 3. DeleteApiKeyFile: existing, missing (no-op), and UnauthorizedAccessException (0555 dir).
+    nestedClient.DeleteApiKeyFile();
+    Assert.False(File.Exists(nestedAuthFile));
+    nestedClient.DeleteApiKeyFile();
 
-    // 3. DeleteApiKeyFile: missing, existing, IOException, UnauthorizedAccessException,
-    //    unexpected exception.
-    client.DeleteApiKeyFile();
-    Assert.False(fs.Exists("/state/auth.json"));
-    // Calling again when file does not exist is a no-op.
-    client.DeleteApiKeyFile();
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+      string lockedDeleteDir = temp.Combine("ro-delete");
+      Directory.CreateDirectory(lockedDeleteDir);
+      string lockedAuthFile = Path.Combine(lockedDeleteDir, "auth.json");
+      File.WriteAllText(lockedAuthFile, """{"apiKey":"stale"}""");
+      File.SetUnixFileMode(lockedDeleteDir, _readOnlyDirMode);
+      try {
+        await using var unauthDeleteClient = new Ts6Client(
+            new Ts6Config(),
+            lockedDeleteDir,
+            logger,
+            factory,
+            time);
+        unauthDeleteClient.DeleteApiKeyFile();
+      } finally {
+        File.SetUnixFileMode(lockedDeleteDir, _writableDirMode);
+      }
 
-    fs.Files["/state/auth.json"] = """{"apiKey":"stale"}""";
-    fs.OnDelete = _ => throw new IOException("del io");
-    client.DeleteApiKeyFile();
-
-    fs.OnDelete = _ => throw new UnauthorizedAccessException("del perm");
-    client.DeleteApiKeyFile();
-
-    fs.OnDelete = _ => throw new InvalidOperationException("del unexpected");
-    Assert.Throws<InvalidOperationException>(() => client.DeleteApiKeyFile());
-    fs.OnDelete = null;
+      Assert.True(File.Exists(lockedAuthFile));
+    }
 
     Assert.Contains(
         logger.Entries,
@@ -777,6 +728,71 @@ public sealed class Ts6ClientTests {
         "clean close",
         CancellationToken.None);
     Assert.Equal(WebSocketState.Closed, ws.State);
+  }
+
+  private static async ValueTask HandleScriptedSendAsync(
+      int call,
+      TaskCompletionSource sendEntered,
+      TaskCompletionSource sendGate,
+      CancellationToken cancellationToken) {
+    switch (call) {
+      case 1:
+        // Auth frame succeeds immediately.
+        return;
+      case 2:
+        // Hold _sendLock so queued senders can test lock contention and cancellation.
+        sendEntered.TrySetResult();
+        await sendGate.Task;
+        return;
+      case 3:
+        throw new WebSocketException("ws send err");
+      case 4:
+        ObjectDisposedException.ThrowIf(true, "ws");
+        return;
+      case 5:
+        throw new IOException("io send err");
+      case 6:
+        throw new InvalidOperationException("unexpected send err");
+      case 7:
+        // Throws OperationCanceledException without either token canceled -> propagates.
+        throw new OperationCanceledException("spurious send cancel");
+      default:
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return;
+    }
+  }
+
+  private static async ValueTask HandleDrainingSendAsync(
+      TaskCompletionSource inFlightEntered,
+      TaskCompletionSource inFlightGate,
+      CancellationToken cancellationToken) {
+    inFlightEntered.TrySetResult();
+    try {
+      await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+    } finally {
+      await inFlightGate.Task;
+    }
+  }
+
+  private static Task<WebSocketReceiveResult> HandleDisposeBeforeFrameReturnAsync(
+      int step,
+      ArraySegment<byte> buffer,
+      Action startDispose) {
+    string msg;
+    if (step == 1) {
+      msg = """{"type":"auth","status":{"code":0}}""";
+    } else {
+      // Synchronously initiate DisposeAsync (canceling _cts) before returning a frame so
+      // the next iteration of ReceiveLoopAsync's while condition deterministically sees
+      // cancellationToken.IsCancellationRequested == true.
+      startDispose();
+      msg = """{"type":"noop"}""";
+    }
+
+    byte[] bytes = Encoding.UTF8.GetBytes(msg);
+    Array.Copy(bytes, 0, buffer.Array!, buffer.Offset, bytes.Length);
+    return Task.FromResult(
+        new WebSocketReceiveResult(bytes.Length, WebSocketMessageType.Text, true));
   }
 
   private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout) {

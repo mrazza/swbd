@@ -10,7 +10,7 @@ namespace Switchboard.Plugins.Ts6;
 /// </summary>
 public sealed class Ts6Plugin : IHotkeyPlugin {
   private static readonly Version _version =
-      ResolveVersion(typeof(Ts6Plugin).Assembly.GetName().Version);
+      typeof(Ts6Plugin).Assembly.GetName().Version ?? new Version(0, 1, 0);
 
   private readonly Func<Ts6Config, string, ILogger, ITs6Client> _clientFactory;
   private readonly TimeProvider _timeProvider;
@@ -211,9 +211,6 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
       }
     }
   }
-
-  internal static Version ResolveVersion(Version? assemblyVersion) =>
-      assemblyVersion ?? new Version(0, 1, 0);
 
   private static bool TryParseAction(string value, out Ts6Action action) {
     if (!string.IsNullOrWhiteSpace(value) &&
