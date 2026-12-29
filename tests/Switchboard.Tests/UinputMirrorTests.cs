@@ -66,11 +66,17 @@ public sealed class UinputMirrorTests {
     using var device = EvdevDevice.TryOpen("/dev/input/event0", logger, out _, syscalls);
     Assert.NotNull(device);
 
-    using var mirror = UinputMirror.TryCreate(device, logger, syscalls);
+    using var mirror = UinputMirror.TryCreate(
+        device,
+        logger,
+        syscalls,
+        keyReleasePollIntervalMs: 1);
     Assert.NotNull(mirror);
 
-    // Slept twice waiting for held key to release, then succeeded without held-key warning.
-    Assert.Equal(2, syscalls.SleepCalls.Count);
+    // Polled 3 times (slept twice waiting for held key to release), then succeeded cleanly.
+    nuint gkeyRequest = NativeMethods.EviocGkey((uint)held.Length);
+    Assert.Equal(3, node.IoctlCallCounts[gkeyRequest]);
+    Assert.Empty(node.KeyStatePolls);
     Assert.DoesNotContain(
         logger.Entries,
         e => e.Message.Contains("keys remain held", StringComparison.Ordinal));
@@ -123,9 +129,14 @@ public sealed class UinputMirrorTests {
     syscalls.RegisterDevice(stuckNode);
     using (var dev = EvdevDevice.TryOpen("/dev/input/event0", logger, out _, syscalls)) {
       Assert.NotNull(dev);
-      using var mirror = UinputMirror.TryCreate(dev, logger, syscalls);
+      using var mirror = UinputMirror.TryCreate(
+          dev,
+          logger,
+          syscalls,
+          keyReleasePollIntervalMs: 1);
       Assert.NotNull(mirror);
-      Assert.Equal(50, syscalls.SleepCalls.Count);
+      nuint gkeyRequest = NativeMethods.EviocGkey((uint)held.Length);
+      Assert.Equal(51, stuckNode.IoctlCallCounts[gkeyRequest]);
       Assert.Contains(
           logger.Entries,
           e => e.Message.Contains("keys remain held", StringComparison.Ordinal));
@@ -189,96 +200,36 @@ public sealed class UinputMirrorTests {
   [Fact]
   public void TryCreateHandlesOpenSetupCreateGrabFailuresAndExceptions() {
     // Open /dev/uinput fails.
-    {
-      FakeLinuxSyscalls syscalls = new() { UinputOpenError = NativeMethods.ErrnoEacces };
-      CapturingLogger logger = new();
-      FakeEvdevNode node = CreateFullNode("/dev/input/event0");
-      syscalls.RegisterDevice(node);
-      using var dev = EvdevDevice.TryOpen("/dev/input/event0", logger, out _, syscalls);
-      Assert.NotNull(dev);
-      Assert.Null(UinputMirror.TryCreate(dev, logger, syscalls));
-      Assert.Contains(
-          logger.Entries,
-          e => e.Message.Contains("Cannot open /dev/uinput", StringComparison.Ordinal));
-    }
+    AssertTryCreateFailure(
+        (_, syscalls) => syscalls.UinputOpenError = NativeMethods.ErrnoEacces,
+        "Cannot open /dev/uinput");
 
     // UI_DEV_SETUP fails.
-    {
-      FakeLinuxSyscalls syscalls = new();
-      syscalls.FailUinputIoctlRequests.Add(NativeMethods.UiDevSetup);
-      CapturingLogger logger = new();
-      FakeEvdevNode node = CreateFullNode("/dev/input/event0");
-      syscalls.RegisterDevice(node);
-      using var dev = EvdevDevice.TryOpen("/dev/input/event0", logger, out _, syscalls);
-      Assert.NotNull(dev);
-      Assert.Null(UinputMirror.TryCreate(dev, logger, syscalls));
-      Assert.Contains(
-          logger.Entries,
-          e => e.Message.Contains("UI_DEV_SETUP failed", StringComparison.Ordinal));
-    }
+    AssertTryCreateFailure(
+        (_, syscalls) => syscalls.FailUinputIoctlRequests.Add(NativeMethods.UiDevSetup),
+        "UI_DEV_SETUP failed");
 
     // UI_DEV_CREATE fails.
-    {
-      FakeLinuxSyscalls syscalls = new();
-      syscalls.FailUinputIoctlRequests.Add(NativeMethods.UiDevCreate);
-      CapturingLogger logger = new();
-      FakeEvdevNode node = CreateFullNode("/dev/input/event0");
-      syscalls.RegisterDevice(node);
-      using var dev = EvdevDevice.TryOpen("/dev/input/event0", logger, out _, syscalls);
-      Assert.NotNull(dev);
-      Assert.Null(UinputMirror.TryCreate(dev, logger, syscalls));
-      Assert.Contains(
-          logger.Entries,
-          e => e.Message.Contains("UI_DEV_CREATE failed", StringComparison.Ordinal));
-    }
+    AssertTryCreateFailure(
+        (_, syscalls) => syscalls.FailUinputIoctlRequests.Add(NativeMethods.UiDevCreate),
+        "UI_DEV_CREATE failed");
 
     // EVIOCGRAB fails -> rolls back with UI_DEV_DESTROY and closes uinput.
-    {
-      FakeLinuxSyscalls syscalls = new();
-      CapturingLogger logger = new();
-      FakeEvdevNode node = CreateFullNode("/dev/input/event0");
-      node.GrabError = NativeMethods.ErrnoEbusy;
-      syscalls.RegisterDevice(node);
-      using var dev = EvdevDevice.TryOpen("/dev/input/event0", logger, out _, syscalls);
-      Assert.NotNull(dev);
-      Assert.Null(UinputMirror.TryCreate(dev, logger, syscalls));
-      Assert.Contains(
-          logger.Entries,
-          e => e.Message.Contains("EVIOCGRAB failed", StringComparison.Ordinal));
-      Assert.Contains(
-          syscalls.RecordedUinputIoctls,
-          x => x.Request == NativeMethods.UiDevDestroy);
-    }
+    AssertTryCreateFailure(
+        (node, _) => node.GrabError = NativeMethods.ErrnoEbusy,
+        "EVIOCGRAB failed",
+        expectDestroy: true);
 
     // Exception BEFORE UI_DEV_CREATE -> closes uinput without UI_DEV_DESTROY.
-    {
-      FakeLinuxSyscalls syscalls = new() {
-        UinputIoctlExceptionFactory = req =>
+    AssertTryCreateThrows(
+        (_, syscalls) => syscalls.UinputIoctlExceptionFactory = req =>
             req == NativeMethods.UiDevSetup ? new InvalidOperationException("setup boom") : null,
-      };
-      FakeEvdevNode node = CreateFullNode("/dev/input/event0");
-      syscalls.RegisterDevice(node);
-      using var dev = EvdevDevice.TryOpen("/dev/input/event0", null, out _, syscalls);
-      Assert.NotNull(dev);
-      Assert.Throws<InvalidOperationException>(() => UinputMirror.TryCreate(dev, null, syscalls));
-      Assert.DoesNotContain(
-          syscalls.RecordedUinputIoctls,
-          x => x.Request == NativeMethods.UiDevDestroy);
-    }
+        expectDestroy: false);
 
     // Exception AFTER UI_DEV_CREATE (during EVIOCGRAB) -> destroys and closes uinput.
-    {
-      FakeLinuxSyscalls syscalls = new();
-      FakeEvdevNode node = CreateFullNode("/dev/input/event0");
-      node.GrabException = new InvalidOperationException("grab boom");
-      syscalls.RegisterDevice(node);
-      using var dev = EvdevDevice.TryOpen("/dev/input/event0", null, out _, syscalls);
-      Assert.NotNull(dev);
-      Assert.Throws<InvalidOperationException>(() => UinputMirror.TryCreate(dev, null, syscalls));
-      Assert.Contains(
-          syscalls.RecordedUinputIoctls,
-          x => x.Request == NativeMethods.UiDevDestroy);
-    }
+    AssertTryCreateThrows(
+        (node, _) => node.GrabException = new InvalidOperationException("grab boom"),
+        expectDestroy: true);
   }
 
   [Fact]
@@ -406,7 +357,8 @@ public sealed class UinputMirrorTests {
         Handler);
 
     List<NativeMethods.InputEventNative> written = syscalls.GetWrittenUinputEvents();
-    // 5 kept events (EV_MSC(0), EV_KEY(48,val=3), EV_KEY(0x200), EV_SYN(1), EV_KEY(48,val=1)) + SYN_REPORT = 6.
+    // 5 kept events (EV_MSC(0), EV_KEY(48,val=3), EV_KEY(0x200), EV_SYN(1), EV_KEY(48,val=1))
+    // plus SYN_REPORT = 6.
     Assert.Equal(6, written.Count);
     Assert.Equal(NativeMethods.EvSyn, written[^1].Type);
     Assert.Equal(NativeMethods.SynReport, written[^1].Code);
@@ -553,6 +505,51 @@ public sealed class UinputMirrorTests {
           .SetLedBit(0)
           .SetSndBit(0)
           .SetPropBit(0);
+
+  private static void AssertTryCreateFailure(
+      Action<FakeEvdevNode, FakeLinuxSyscalls> configureFailure,
+      string expectedLogFragment,
+      bool expectDestroy = false) {
+    FakeLinuxSyscalls syscalls = new();
+    CapturingLogger logger = new();
+    FakeEvdevNode node = CreateFullNode("/dev/input/event0");
+    configureFailure(node, syscalls);
+    syscalls.RegisterDevice(node);
+
+    using var dev = EvdevDevice.TryOpen("/dev/input/event0", logger, out _, syscalls);
+    Assert.NotNull(dev);
+    Assert.Null(UinputMirror.TryCreate(dev, logger, syscalls));
+    Assert.Contains(
+        logger.Entries,
+        e => e.Message.Contains(expectedLogFragment, StringComparison.Ordinal));
+    if (expectDestroy) {
+      Assert.Contains(
+          syscalls.RecordedUinputIoctls,
+          x => x.Request == NativeMethods.UiDevDestroy);
+    }
+  }
+
+  private static void AssertTryCreateThrows(
+      Action<FakeEvdevNode, FakeLinuxSyscalls> configureFailure,
+      bool expectDestroy) {
+    FakeLinuxSyscalls syscalls = new();
+    FakeEvdevNode node = CreateFullNode("/dev/input/event0");
+    configureFailure(node, syscalls);
+    syscalls.RegisterDevice(node);
+
+    using var dev = EvdevDevice.TryOpen("/dev/input/event0", null, out _, syscalls);
+    Assert.NotNull(dev);
+    Assert.Throws<InvalidOperationException>(() => UinputMirror.TryCreate(dev, null, syscalls));
+    if (expectDestroy) {
+      Assert.Contains(
+          syscalls.RecordedUinputIoctls,
+          x => x.Request == NativeMethods.UiDevDestroy);
+    } else {
+      Assert.DoesNotContain(
+          syscalls.RecordedUinputIoctls,
+          x => x.Request == NativeMethods.UiDevDestroy);
+    }
+  }
 
   private static void AssertCloneFails(Action<FakeEvdevNode, FakeLinuxSyscalls> configureFailure) {
     FakeLinuxSyscalls syscalls = new();

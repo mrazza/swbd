@@ -4,144 +4,12 @@ using Switchboard.Input.Linux;
 
 namespace Switchboard.Tests;
 
-internal sealed class FakeEvdevNode {
-  public string Path { get; init; } = "/dev/input/event0";
-
-  public int? OpenError { get; set; }
-
-  public string? DeviceName { get; set; } = "Fake Keyboard";
-
-  public byte[]? RawNameBytes { get; set; }
-
-  public int? NameIoctlReturnLength { get; set; }
-
-  public bool FailInputIdIoctl { get; set; }
-
-  public NativeMethods.InputId InputId { get; set; } = new() {
-    Bustype = 3,
-    Vendor = 0x1234,
-    Product = 0x5678,
-    Version = 1,
-  };
-
-  public byte[] EvBits { get; } = new byte[(NativeMethods.EvMax / 8) + 1];
-
-  public byte[] KeyBits { get; } = new byte[(NativeMethods.KeyCnt + 7) / 8];
-
-  public byte[] RelBits { get; } = new byte[(NativeMethods.RelCnt + 7) / 8];
-
-  public byte[] AbsBits { get; } = new byte[(NativeMethods.AbsCnt + 7) / 8];
-
-  public byte[] MscBits { get; } = new byte[(NativeMethods.MscCnt + 7) / 8];
-
-  public byte[] SwBits { get; } = new byte[(NativeMethods.SwCnt + 7) / 8];
-
-  public byte[] LedBits { get; } = new byte[(NativeMethods.LedCnt + 7) / 8];
-
-  public byte[] SndBits { get; } = new byte[(NativeMethods.SndCnt + 7) / 8];
-
-  public byte[] PropBits { get; } = new byte[(NativeMethods.InputPropCnt + 7) / 8];
-
-  public Dictionary<int, NativeMethods.InputAbsInfo> AbsInfos { get; } = [];
-
-  public HashSet<int> FailGabsAxes { get; } = [];
-
-  public bool FailPropIoctl { get; set; }
-
-  public HashSet<nuint> FailIoctlRequests { get; } = [];
-
-  public HashSet<nuint> FailIoctlRequestsOnSecondCall { get; } = [];
-
-  public Dictionary<nuint, int> IoctlCallCounts { get; } = [];
-
-  public Func<nuint, Exception?>? IoctlExceptionFactory { get; set; }
-
-  public Queue<byte[]?> KeyStatePolls { get; } = new();
-
-  public bool FailKeyStateIoctl { get; set; }
-
-  public int? GrabError { get; set; }
-
-  public Exception? GrabException { get; set; }
-
-  public Queue<Func<byte[]?, nint>> ReadActions { get; } = new();
-
-  public List<nuint> GrabCalls { get; } = [];
-
-  public int AssignedFd { get; set; } = -1;
-
-  public bool Closed { get; set; }
-
-  public FakeEvdevNode SetEvBit(ushort evType) {
-    SetBit(EvBits, evType);
-    return this;
-  }
-
-  public FakeEvdevNode SetKeyBit(int code) {
-    SetEvBit(NativeMethods.EvKey);
-    SetBit(KeyBits, code);
-    return this;
-  }
-
-  public FakeEvdevNode SetRelBit(int code) {
-    SetEvBit(NativeMethods.EvRel);
-    SetBit(RelBits, code);
-    return this;
-  }
-
-  public FakeEvdevNode SetAbsBit(int axis, NativeMethods.InputAbsInfo? info = null) {
-    SetEvBit(NativeMethods.EvAbs);
-    SetBit(AbsBits, axis);
-    if (info.HasValue) {
-      AbsInfos[axis] = info.Value;
-    }
-
-    return this;
-  }
-
-  public FakeEvdevNode SetMscBit(int code) {
-    SetEvBit(NativeMethods.EvMsc);
-    SetBit(MscBits, code);
-    return this;
-  }
-
-  public FakeEvdevNode SetSwBit(int code) {
-    SetEvBit(NativeMethods.EvSw);
-    SetBit(SwBits, code);
-    return this;
-  }
-
-  public FakeEvdevNode SetLedBit(int code) {
-    SetEvBit(NativeMethods.EvLed);
-    SetBit(LedBits, code);
-    return this;
-  }
-
-  public FakeEvdevNode SetSndBit(int code) {
-    SetEvBit(NativeMethods.EvSnd);
-    SetBit(SndBits, code);
-    return this;
-  }
-
-  public FakeEvdevNode SetPropBit(int prop) {
-    SetBit(PropBits, prop);
-    return this;
-  }
-
-  public static void SetBit(byte[] bits, int bitIndex) {
-    bits[bitIndex >> 3] |= (byte)(1 << (bitIndex & 7));
-  }
-}
-
-internal delegate nint FakeWriteHandler(ReadOnlySpan<byte> buffer);
-
-internal delegate nint FakeReadHandler(Span<byte> buffer);
-
-internal delegate int FakeEpollWaitHandler(Span<NativeMethods.EpollEventItem> results);
-
 internal sealed class FakeLinuxSyscalls : ILinuxSyscalls {
-  private int _nextFd = 100;
-  private int _lastError;
+  public delegate nint FakeWriteHandler(ReadOnlySpan<byte> buffer);
+
+  public delegate nint FakeReadHandler(Span<byte> buffer);
+
+  public delegate int FakeEpollWaitHandler(Span<NativeMethods.EpollEventItem> results);
 
   private readonly Dictionary<string, FakeEvdevNode> _nodesByPath = new(StringComparer.Ordinal);
   private readonly Dictionary<int, FakeEvdevNode> _nodesByFd = [];
@@ -195,17 +63,14 @@ internal sealed class FakeLinuxSyscalls : ILinuxSyscalls {
 
   public List<byte> WrittenUinputBytes { get; } = [];
 
-  public List<int> SleepCalls { get; } = [];
-
   public int WakeSignalCount { get; private set; }
 
   public bool AutoEnqueueWakeOnSignal { get; set; } = true;
 
-  public Func<string, bool>? FileExistsOverride { get; set; }
-
-  public Func<string, string>? ReadAllTextOverride { get; set; }
-
   public IReadOnlySet<int> ClosedFds => _closedFds;
+
+  private int _nextFd = 100;
+  private int _lastError;
 
   public void SetLastError(int errno) {
     lock (_lock) {
@@ -381,9 +246,9 @@ internal sealed class FakeLinuxSyscalls : ILinuxSyscalls {
         Value = value,
       };
 
-  public int Open(string pathname, int flags) {
+  public int Open(string pathName, int flags) {
     lock (_lock) {
-      if (pathname == "/dev/uinput") {
+      if (pathName == "/dev/uinput") {
         if (UinputOpenError.HasValue) {
           _lastError = UinputOpenError.Value;
           return -1;
@@ -394,7 +259,7 @@ internal sealed class FakeLinuxSyscalls : ILinuxSyscalls {
         return ufd;
       }
 
-      if (!_nodesByPath.TryGetValue(pathname, out FakeEvdevNode? node)) {
+      if (!_nodesByPath.TryGetValue(pathName, out FakeEvdevNode? node)) {
         _lastError = NativeMethods.ErrnoEnoent;
         return -1;
       }
@@ -761,7 +626,7 @@ internal sealed class FakeLinuxSyscalls : ILinuxSyscalls {
     }
   }
 
-  public int InotifyAddWatch(int fd, string pathname, uint mask) {
+  public int InotifyAddWatch(int fd, string pathName, uint mask) {
     lock (_lock) {
       if (InotifyAddWatchError.HasValue) {
         _lastError = InotifyAddWatchError.Value;
@@ -772,7 +637,7 @@ internal sealed class FakeLinuxSyscalls : ILinuxSyscalls {
     }
   }
 
-  public int EventFd(uint initval, int flags) {
+  public int EventFd(uint initVal, int flags) {
     lock (_lock) {
       if (EventFdError.HasValue) {
         _lastError = EventFdError.Value;
@@ -787,18 +652,6 @@ internal sealed class FakeLinuxSyscalls : ILinuxSyscalls {
   public int GetLastError() {
     lock (_lock) {
       return _lastError;
-    }
-  }
-
-  public bool FileExists(string path) =>
-      FileExistsOverride is not null ? FileExistsOverride(path) : File.Exists(path);
-
-  public string ReadAllText(string path) =>
-      ReadAllTextOverride is not null ? ReadAllTextOverride(path) : File.ReadAllText(path);
-
-  public void Sleep(int milliseconds) {
-    lock (_lock) {
-      SleepCalls.Add(milliseconds);
     }
   }
 }
