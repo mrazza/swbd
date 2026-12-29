@@ -12,7 +12,20 @@ namespace Switchboard.Plugins.Exec;
 /// </summary>
 public sealed class ExecPlugin : IHotkeyPlugin {
   private static readonly Version _version =
-      typeof(ExecPlugin).Assembly.GetName().Version ?? new Version(0, 1, 0);
+      ResolveVersion(typeof(ExecPlugin).Assembly.GetName().Version);
+
+  private readonly IProcessRunner _processRunner;
+
+  /// <summary>
+  /// Initializes a new instance of <see cref="ExecPlugin"/>.
+  /// </summary>
+  public ExecPlugin()
+      : this(SystemProcessRunner.Instance) {
+  }
+
+  internal ExecPlugin(IProcessRunner processRunner) {
+    _processRunner = processRunner;
+  }
 
   /// <inheritdoc />
   public string Id => "exec";
@@ -126,10 +139,7 @@ public sealed class ExecPlugin : IHotkeyPlugin {
 
     foreach (JsonElement item in argsElement.EnumerateArray()) {
       if (item.ValueKind == JsonValueKind.String) {
-        string? arg = item.GetString();
-        if (arg is not null) {
-          startInfo.ArgumentList.Add(arg);
-        }
+        startInfo.ArgumentList.Add(item.GetString()!);
       } else {
         Log.NonStringArgItem(_logger, bindingId);
       }
@@ -175,19 +185,16 @@ public sealed class ExecPlugin : IHotkeyPlugin {
         return false;
       }
 
-      string rawPhase = phaseElement.GetString() ?? string.Empty;
+      string rawPhase = phaseElement.GetString()!;
       if (!TryParseEnum(rawPhase, out configuredPhase)) {
         Log.InvalidPhaseValue(_logger, bindingId, rawPhase);
         return false;
       }
     }
 
-    return configuredPhase switch {
-      ExecPhase.Both => true,
-      ExecPhase.Pressed => actualPhase == TriggerPhase.Pressed,
-      ExecPhase.Released => actualPhase == TriggerPhase.Released,
-      _ => false,
-    };
+    return configuredPhase == ExecPhase.Both ||
+        (configuredPhase == ExecPhase.Pressed && actualPhase == TriggerPhase.Pressed) ||
+        (configuredPhase == ExecPhase.Released && actualPhase == TriggerPhase.Released);
   }
 
   private bool TryGetRequiredCommand(
@@ -235,12 +242,11 @@ public sealed class ExecPlugin : IHotkeyPlugin {
       "CA1031:Do not catch general exception types",
       Justification = "Process launch failures must be logged without crashing the daemon loop.")]
   private void StartAndReapProcess(ProcessStartInfo startInfo, string bindingId) {
-    Process? process = null;
+    IRunningProcess? process;
     try {
-      process = Process.Start(startInfo);
+      process = _processRunner.Start(startInfo);
     } catch (Exception ex) {
       Log.FailedToStartCommand(_logger, ex, bindingId, startInfo.FileName);
-      process?.Dispose();
       return;
     }
 
@@ -256,7 +262,7 @@ public sealed class ExecPlugin : IHotkeyPlugin {
       "Design",
       "CA1031:Do not catch general exception types",
       Justification = "Background process reaping must not emit unobserved task exceptions.")]
-  private async Task ReapProcessAsync(Process process, string command, string bindingId) {
+  private async Task ReapProcessAsync(IRunningProcess process, string command, string bindingId) {
     try {
       await process.WaitForExitAsync().ConfigureAwait(false);
     } catch (Exception ex) {
@@ -265,6 +271,9 @@ public sealed class ExecPlugin : IHotkeyPlugin {
       process.Dispose();
     }
   }
+
+  internal static Version ResolveVersion(Version? assemblyVersion) =>
+      assemblyVersion ?? new Version(0, 1, 0);
 
   private static bool TryParseEnum<TEnum>(string value, out TEnum parsed)
       where TEnum : struct, Enum {

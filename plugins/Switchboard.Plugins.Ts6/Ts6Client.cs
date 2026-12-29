@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net.WebSockets;
+using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -11,7 +12,7 @@ namespace Switchboard.Plugins.Ts6;
 /// <summary>
 /// Resilient WebSocket client for the local TeamSpeak 6 Remote Apps API.
 /// </summary>
-public sealed class Ts6Client : IAsyncDisposable {
+public sealed class Ts6Client : ITs6Client {
   private sealed class AuthFileData {
     [JsonPropertyName("apiKey")]
     public string ApiKey { get; init; } = string.Empty;
@@ -24,6 +25,13 @@ public sealed class Ts6Client : IAsyncDisposable {
   private readonly Ts6Config _config;
   private readonly string _authFilePath;
   private readonly ILogger _logger;
+  private readonly ITs6WebSocketFactory _webSocketFactory;
+  private readonly ITs6FileSystem _fileSystem;
+  private readonly TimeProvider _timeProvider;
+  [SupportedOSPlatformGuard("linux")]
+  [SupportedOSPlatformGuard("macos")]
+  [SupportedOSPlatformGuard("freebsd")]
+  private readonly bool _applyUnixFileMode;
   private readonly SemaphoreSlim _sendLock = new(1, 1);
   private readonly CancellationTokenSource _cts = new();
   private readonly TaskCompletionSource _sendsDrained =
@@ -32,7 +40,7 @@ public sealed class Ts6Client : IAsyncDisposable {
   /// <summary>Gets whether the client is currently connected and authenticated with TS6.</summary>
   public bool IsAuthenticated => _authenticated;
 
-  private ClientWebSocket? _socket;
+  private ITs6WebSocket? _socket;
   private Task? _loopTask;
   private string _apiKey = string.Empty;
   private volatile bool _authenticated;
@@ -43,10 +51,32 @@ public sealed class Ts6Client : IAsyncDisposable {
   /// Initializes a new <see cref="Ts6Client"/> using <paramref name="stateDirectory"/> for API
   /// key persistence.
   /// </summary>
-  public Ts6Client(Ts6Config config, string stateDirectory, ILogger logger) {
+  public Ts6Client(Ts6Config config, string stateDirectory, ILogger logger)
+      : this(
+          config,
+          stateDirectory,
+          logger,
+          ClientWebSocketFactory.Instance,
+          SystemTs6FileSystem.Instance,
+          TimeProvider.System,
+          OperatingSystem.IsLinux() | OperatingSystem.IsMacOS() | OperatingSystem.IsFreeBSD()) {
+  }
+
+  internal Ts6Client(
+      Ts6Config config,
+      string stateDirectory,
+      ILogger logger,
+      ITs6WebSocketFactory webSocketFactory,
+      ITs6FileSystem fileSystem,
+      TimeProvider timeProvider,
+      bool applyUnixFileMode) {
     _config = config;
     _authFilePath = Path.Combine(stateDirectory, "auth.json");
     _logger = logger;
+    _webSocketFactory = webSocketFactory;
+    _fileSystem = fileSystem;
+    _timeProvider = timeProvider;
+    _applyUnixFileMode = applyUnixFileMode;
     _apiKey = LoadApiKey();
   }
 
@@ -75,7 +105,7 @@ public sealed class Ts6Client : IAsyncDisposable {
         return;
       }
 
-      ClientWebSocket? socket = Volatile.Read(ref _socket);
+      ITs6WebSocket? socket = Volatile.Read(ref _socket);
       if (socket is null || socket.State != WebSocketState.Open || !_authenticated) {
         return;
       }
@@ -119,8 +149,6 @@ public sealed class Ts6Client : IAsyncDisposable {
       } catch (OperationCanceledException) when (
           _cts.IsCancellationRequested && !cancellationToken.IsCancellationRequested) {
         // Client is shutting down; treat as no-op.
-      } catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
-        throw;
       } catch (Exception ex) when (
           ex is WebSocketException or ObjectDisposedException or IOException) {
         Log.ButtonPressSendFailed(_logger, resolvedButton, ex.Message);
@@ -146,7 +174,7 @@ public sealed class Ts6Client : IAsyncDisposable {
     _authenticated = false;
     await _cts.CancelAsync().ConfigureAwait(false);
 
-    ClientWebSocket? socket = Interlocked.Exchange(ref _socket, null);
+    ITs6WebSocket? socket = Interlocked.Exchange(ref _socket, null);
     if (socket is not null) {
       try {
         if (socket.State == WebSocketState.Open) {
@@ -165,11 +193,7 @@ public sealed class Ts6Client : IAsyncDisposable {
     }
 
     if (_loopTask is not null) {
-      try {
-        await _loopTask.ConfigureAwait(false);
-      } catch (OperationCanceledException) {
-        // Expected on shutdown.
-      }
+      await _loopTask.ConfigureAwait(false);
     }
 
     if (Volatile.Read(ref _inFlightSends) > 0) {
@@ -186,10 +210,10 @@ public sealed class Ts6Client : IAsyncDisposable {
 
     while (!cancellationToken.IsCancellationRequested) {
       bool retryImmediately = false;
-      ClientWebSocket? ws = null;
+      ITs6WebSocket? ws = null;
 
       try {
-        ws = new ClientWebSocket();
+        ws = _webSocketFactory.Create();
         Log.ConnectingToTs6(_logger, uri);
         await ws.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
 
@@ -230,7 +254,10 @@ public sealed class Ts6Client : IAsyncDisposable {
       if (!retryImmediately) {
         Log.ReconnectingInMs(_logger, delayMs);
         try {
-          await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+          await Task.Delay(
+              TimeSpan.FromMilliseconds(delayMs),
+              _timeProvider,
+              cancellationToken).ConfigureAwait(false);
         } catch (OperationCanceledException) {
           break;
         }
@@ -241,7 +268,7 @@ public sealed class Ts6Client : IAsyncDisposable {
   }
 
   private async Task SendAuthAsync(
-      ClientWebSocket ws,
+      ITs6WebSocket ws,
       string apiKey,
       CancellationToken cancellationToken) {
     var authRequest = new Ts6Request<AuthRequestPayload> {
@@ -276,7 +303,7 @@ public sealed class Ts6Client : IAsyncDisposable {
   }
 
   private async Task<(bool WasAuthenticated, bool ClearedStaleKey)> ReceiveLoopAsync(
-      ClientWebSocket ws,
+      ITs6WebSocket ws,
       bool usedCachedKey,
       CancellationToken cancellationToken) {
     byte[] buffer = new byte[4096];
@@ -346,12 +373,12 @@ public sealed class Ts6Client : IAsyncDisposable {
         return (false, false, false);
       }
 
-      AuthResponse? response = JsonSerializer.Deserialize<AuthResponse>(json, _jsonOptions);
-      int? statusCode = response?.Status?.Code;
-      string? statusMessage = response?.Status?.Message;
+      AuthResponse response = JsonSerializer.Deserialize<AuthResponse>(json, _jsonOptions)!;
+      int? statusCode = response.Status?.Code;
+      string? statusMessage = response.Status?.Message;
 
       if (statusCode == 0) {
-        string? newApiKey = response?.Payload?.GetApiKey();
+        string? newApiKey = response.Payload?.GetApiKey();
         if (!string.IsNullOrEmpty(newApiKey)) {
           Volatile.Write(ref _apiKey, newApiKey);
           SaveApiKey(newApiKey);
@@ -382,13 +409,13 @@ public sealed class Ts6Client : IAsyncDisposable {
     }
   }
 
-  private string LoadApiKey() {
+  internal string LoadApiKey() {
     try {
-      if (!File.Exists(_authFilePath)) {
+      if (!_fileSystem.Exists(_authFilePath)) {
         return string.Empty;
       }
 
-      string json = File.ReadAllText(_authFilePath);
+      string json = _fileSystem.ReadAllText(_authFilePath);
       AuthFileData? data = JsonSerializer.Deserialize<AuthFileData>(json, _jsonOptions);
       return string.IsNullOrWhiteSpace(data?.ApiKey) ? string.Empty : data.ApiKey;
     } catch (Exception ex) when (
@@ -398,11 +425,11 @@ public sealed class Ts6Client : IAsyncDisposable {
     }
   }
 
-  private void SaveApiKey(string apiKey) {
+  internal void SaveApiKey(string apiKey) {
     try {
       string? dir = Path.GetDirectoryName(_authFilePath);
       if (!string.IsNullOrEmpty(dir)) {
-        Directory.CreateDirectory(dir);
+        _fileSystem.CreateDirectory(dir);
       }
 
       var data = new AuthFileData {
@@ -416,19 +443,19 @@ public sealed class Ts6Client : IAsyncDisposable {
         Share = FileShare.None,
       };
 
-      if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+      if (_applyUnixFileMode) {
         options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
       }
 
-      using (var stream = new FileStream(_authFilePath, options))
+      using (Stream stream = _fileSystem.OpenWrite(_authFilePath, options))
       using (var writer = new StreamWriter(
           stream,
           new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))) {
         writer.Write(json);
       }
 
-      if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
-        File.SetUnixFileMode(
+      if (_applyUnixFileMode) {
+        _fileSystem.SetUnixFileMode(
             _authFilePath,
             UnixFileMode.UserRead | UnixFileMode.UserWrite);
       }
@@ -437,10 +464,10 @@ public sealed class Ts6Client : IAsyncDisposable {
     }
   }
 
-  private void DeleteApiKeyFile() {
+  internal void DeleteApiKeyFile() {
     try {
-      if (File.Exists(_authFilePath)) {
-        File.Delete(_authFilePath);
+      if (_fileSystem.Exists(_authFilePath)) {
+        _fileSystem.Delete(_authFilePath);
       }
     } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
       Log.FailedToRemoveAuthFile(_logger, _authFilePath, ex.Message);
