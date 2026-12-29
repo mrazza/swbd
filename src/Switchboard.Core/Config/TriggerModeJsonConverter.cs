@@ -9,8 +9,10 @@ namespace Switchboard.Core.Config;
 /// configuration validation can report all errors in a single pass.
 /// </summary>
 internal sealed class TriggerModeJsonConverter : JsonConverter<TriggerMode> {
+  /// <inheritdoc />
   public override bool HandleNull => true;
 
+  /// <inheritdoc />
   public override TriggerMode Read(
       ref Utf8JsonReader reader,
       Type typeToConvert,
@@ -39,6 +41,7 @@ internal sealed class TriggerModeJsonConverter : JsonConverter<TriggerMode> {
     return TriggerMode.Invalid;
   }
 
+  /// <inheritdoc />
   public override void Write(
       Utf8JsonWriter writer,
       TriggerMode value,

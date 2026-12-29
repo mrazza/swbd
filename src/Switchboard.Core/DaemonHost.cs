@@ -50,6 +50,10 @@ public sealed class DaemonHost : IAsyncDisposable {
           _defaultShutdownFlushTimeout) {
   }
 
+  /// <summary>
+  /// Initializes a new <see cref="DaemonHost"/> with custom dispatch channel capacity and
+  /// shutdown flush timeout settings.
+  /// </summary>
   internal DaemonHost(
       IInputProvider inputProvider,
       string? configPath,

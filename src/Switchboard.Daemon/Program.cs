@@ -10,9 +10,15 @@ using Switchboard.Input.Linux;
 
 namespace Switchboard.Daemon;
 
+/// <summary>
+/// Entry point and CLI command wiring for the <c>swbd</c> Switchboard daemon executable.
+/// </summary>
 internal static class Program {
   private const string _executableName = "swbd";
 
+  /// <summary>
+  /// Parses command-line arguments and executes the selected <c>swbd</c> command.
+  /// </summary>
   public static async Task<int> Main(string[] args) {
     RootCommand rootCommand = BuildRootCommand();
     InvocationConfiguration invocationConfig = new() {
@@ -21,6 +27,9 @@ internal static class Program {
     return await rootCommand.Parse(args).InvokeAsync(invocationConfig).ConfigureAwait(false);
   }
 
+  /// <summary>
+  /// Builds the root <see cref="RootCommand"/> with all <c>swbd</c> options and subcommands.
+  /// </summary>
   internal static RootCommand BuildRootCommand(
       Func<ILoggerFactory, string, IInputProvider>? createInputProvider = null) {
     Func<ILoggerFactory, string, IInputProvider> providerFactory =
@@ -83,6 +92,9 @@ internal static class Program {
     return rootCommand;
   }
 
+  /// <summary>
+  /// Attempts to parse a log level name or short alias into a <see cref="LogLevel"/> value.
+  /// </summary>
   internal static bool TryParseLogLevel(string value, out LogLevel level) {
     if (string.IsNullOrWhiteSpace(value)) {
       level = LogLevel.Information;
@@ -119,6 +131,9 @@ internal static class Program {
     }
   }
 
+  /// <summary>
+  /// Creates the default Linux evdev <see cref="IInputProvider"/> for the given logger category.
+  /// </summary>
   internal static IInputProvider CreateDefaultInputProvider(
       ILoggerFactory loggerFactory,
       string loggerCategory) {

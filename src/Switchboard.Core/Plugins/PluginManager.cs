@@ -194,6 +194,9 @@ public sealed class PluginManager : IAsyncDisposable {
     await UnloadAllAsync().ConfigureAwait(false);
   }
 
+  /// <summary>
+  /// Loads and initializes referenced plugins using a pre-discovered plugin map.
+  /// </summary>
   internal Task LoadPluginsAsync(
       SwitchboardConfig config,
       string configDirectory,
