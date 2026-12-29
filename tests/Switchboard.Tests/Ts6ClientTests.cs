@@ -377,7 +377,9 @@ public sealed class Ts6ClientTests {
     client.Start();
     await WaitUntilAsync(() => calls >= 1, TimeSpan.FromSeconds(5));
     ws.EnqueueText("""{"type":"auth","status":{"code":0}}""");
-    await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
+    await WaitUntilAsync(
+        () => client.IsAuthenticated && ws.ReceiveCallCount >= 2,
+        TimeSpan.FromSeconds(5));
 
     // Post-lock re-check when socket.State changes away from Open.
     Task first = client.SendButtonPressAsync("a", true, CancellationToken.None);

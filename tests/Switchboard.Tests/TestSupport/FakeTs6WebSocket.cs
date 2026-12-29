@@ -30,6 +30,8 @@ internal sealed class FakeTs6WebSocket : WebSocket {
 
   public int DisposeCount { get; private set; }
 
+  public int ReceiveCallCount => Volatile.Read(ref _receiveCallCount);
+
   public IReadOnlyList<string> SentMessages => [.. _sentMessages];
 
   public Func<ReadOnlyMemory<byte>, WebSocketMessageType, bool, CancellationToken, ValueTask>?
@@ -41,6 +43,7 @@ internal sealed class FakeTs6WebSocket : WebSocket {
   public Func<WebSocketCloseStatus, string?, CancellationToken, Task>? OnClose { get; set; }
 
   private WebSocketState _state = WebSocketState.Open;
+  private int _receiveCallCount;
 
   public void SetState(WebSocketState state) => _state = state;
 
@@ -114,6 +117,7 @@ internal sealed class FakeTs6WebSocket : WebSocket {
   public override async Task<WebSocketReceiveResult> ReceiveAsync(
       ArraySegment<byte> buffer,
       CancellationToken cancellationToken) {
+    Interlocked.Increment(ref _receiveCallCount);
     if (OnReceive is not null) {
       return await OnReceive(buffer, cancellationToken);
     }
