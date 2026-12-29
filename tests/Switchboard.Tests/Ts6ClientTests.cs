@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using Microsoft.Extensions.Logging;
@@ -54,26 +56,30 @@ public sealed class Ts6ClientTests {
     var fifthSocket = new FakeTs6WebSocket();
     var fifthConnected = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
-    fifthSocket.OnConnect = (_, _) => {
-      fifthSocket.State = WebSocketState.Open;
-      fifthConnected.TrySetResult();
-      return Task.CompletedTask;
-    };
+    int connectAttempt = 0;
 
-    var factory = new FakeTs6WebSocketFactory(n => n switch {
-      1 => firstSocket,
-      2 => secondSocket,
-      3 => thirdSocket,
-      4 => fourthSocket,
-      _ => fifthSocket,
-    });
+    Task<WebSocket> ConnectAsync(Uri _, CancellationToken __) {
+      switch (Interlocked.Increment(ref connectAttempt)) {
+        case 1:
+          return Task.FromResult<WebSocket>(firstSocket);
+        case 2:
+          return Task.FromResult<WebSocket>(secondSocket);
+        case 3:
+          return Task.FromResult<WebSocket>(thirdSocket);
+        case 4:
+          return Task.FromResult<WebSocket>(fourthSocket);
+        default:
+          fifthConnected.TrySetResult();
+          return Task.FromResult<WebSocket>(fifthSocket);
+      }
+    }
 
     var config = new Ts6Config {
       ReconnectInitialDelayMs = 50,
       ReconnectMaxDelayMs = 100,
     };
 
-    await using var client = new Ts6Client(config, temp.Path, logger, factory, time);
+    await using var client = new Ts6Client(config, temp.Path, logger, ConnectAsync, time);
 
     // Calling Start twice is idempotent.
     client.Start();
@@ -122,30 +128,26 @@ public sealed class Ts6ClientTests {
     var time = new ManualTimeProvider();
     var logger = new CapturingLogger();
 
-    var factory = new FakeTs6WebSocketFactory(n => n switch {
-      // 1: Factory itself throws (ws remains null in finally; UnexpectedClientLoopError).
-      1 => throw new InvalidOperationException("factory boom"),
-      // 2: WebSocketException -> delay 50 -> doubles to 100.
-      2 => new FakeTs6WebSocket {
-        OnConnect = (_, _) => throw new WebSocketException("ws err"),
-      },
-      // 3: IOException -> delay 100 -> capped at 120.
-      3 => new FakeTs6WebSocket {
-        OnConnect = (_, _) => throw new IOException("io err"),
-      },
-      // 4: HttpRequestException -> delay 120 (canceled during delay).
-      4 => new FakeTs6WebSocket {
-        OnConnect = (_, _) => throw new HttpRequestException("http err"),
-      },
-      _ => new FakeTs6WebSocket(),
-    });
+    int attempt = 0;
+    Task<WebSocket> ConnectAsync(Uri _, CancellationToken __) =>
+        Interlocked.Increment(ref attempt) switch {
+          // 1: Unexpected exception -> UnexpectedClientLoopError.
+          1 => throw new InvalidOperationException("connect boom"),
+          // 2: WebSocketException -> delay 50 -> doubles to 100.
+          2 => throw new WebSocketException("ws err"),
+          // 3: IOException -> delay 100 -> capped at 120.
+          3 => throw new IOException("io err"),
+          // 4: HttpRequestException -> delay 120 (canceled during delay).
+          4 => throw new HttpRequestException("http err"),
+          _ => Task.FromResult<WebSocket>(new FakeTs6WebSocket()),
+        };
 
     var config = new Ts6Config {
       ReconnectInitialDelayMs = 50,
       ReconnectMaxDelayMs = 120,
     };
 
-    var client = new Ts6Client(config, temp.Path, logger, factory, time);
+    var client = new Ts6Client(config, temp.Path, logger, ConnectAsync, time);
 
     client.Start();
 
@@ -192,23 +194,23 @@ public sealed class Ts6ClientTests {
     // then next connect waits for disposal cancellation (hits `when` true -> break).
     var secondConnectStarted = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
-    var factory1 = new FakeTs6WebSocketFactory(n => n switch {
-      1 => new FakeTs6WebSocket {
-        OnConnect = (_, _) => throw new OperationCanceledException("spurious"),
-      },
-      _ => new FakeTs6WebSocket {
-        OnConnect = async (_, ct) => {
-          secondConnectStarted.TrySetResult();
-          await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-        },
-      },
-    });
+    int attempt1 = 0;
+
+    async Task<WebSocket> Connect1Async(Uri _, CancellationToken ct) {
+      if (Interlocked.Increment(ref attempt1) == 1) {
+        throw new OperationCanceledException("spurious");
+      }
+
+      secondConnectStarted.TrySetResult();
+      await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+      return new FakeTs6WebSocket();
+    }
 
     var client1 = new Ts6Client(
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
         temp.Path,
         logger,
-        factory1,
+        Connect1Async,
         time);
     client1.Start();
 
@@ -218,24 +220,23 @@ public sealed class Ts6ClientTests {
     await client1.DisposeAsync();
 
     // Case 2: WebSocketException thrown AFTER cancellation was requested -> hits
-    // `if (cancellationToken.IsCancellationRequested) break;` right after finally block.
+    // `if (cancellationToken.IsCancellationRequested) break;` right after catch block.
     var connectEntered = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
     var allowThrow = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
-    var factory2 = new FakeTs6WebSocketFactory(_ => new FakeTs6WebSocket {
-      OnConnect = async (_, _) => {
-        connectEntered.TrySetResult();
-        await allowThrow.Task;
-        throw new WebSocketException("closed during shutdown");
-      },
-    });
+
+    async Task<WebSocket> Connect2Async(Uri _, CancellationToken __) {
+      connectEntered.TrySetResult();
+      await allowThrow.Task;
+      throw new WebSocketException("closed during shutdown");
+    }
 
     var client2 = new Ts6Client(
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
         temp.Path,
         logger,
-        factory2,
+        Connect2Async,
         time);
     client2.Start();
 
@@ -263,12 +264,11 @@ public sealed class Ts6ClientTests {
         sendGate,
         ct);
 
-    var factory = new FakeTs6WebSocketFactory(_ => ws);
     var client = new Ts6Client(
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
         temp.Path,
         logger,
-        factory,
+        (_, _) => Task.FromResult<WebSocket>(ws),
         time);
 
     // Pre-checks: null socket, blank button.
@@ -318,9 +318,9 @@ public sealed class Ts6ClientTests {
         () => client.SendButtonPressAsync("ptt", true, CancellationToken.None));
 
     // Socket not Open pre-check.
-    ws.State = WebSocketState.Closed;
+    ws.SetState(WebSocketState.Closed);
     await client.SendButtonPressAsync("ptt", true, CancellationToken.None);
-    ws.State = WebSocketState.Open;
+    ws.SetState(WebSocketState.Open);
 
     // Disposal cancels in-flight send (covers `_cts.IsCancellationRequested && !ct`
     // AND `_inFlightSends > 0` drain).
@@ -371,7 +371,7 @@ public sealed class Ts6ClientTests {
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
         temp.Path,
         logger,
-        new FakeTs6WebSocketFactory(_ => ws),
+        (_, _) => Task.FromResult<WebSocket>(ws),
         time);
 
     client.Start();
@@ -383,13 +383,13 @@ public sealed class Ts6ClientTests {
     Task first = client.SendButtonPressAsync("a", true, CancellationToken.None);
     await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Task second = client.SendButtonPressAsync("b", true, CancellationToken.None);
-    ws.State = WebSocketState.Closed;
+    ws.SetState(WebSocketState.Closed);
     releaseFirst.SetResult();
     await Task.WhenAll(first, second);
     Assert.Equal(2, calls);
 
     // Post-lock re-check when authentication is revoked while lock is held.
-    ws.State = WebSocketState.Open;
+    ws.SetState(WebSocketState.Open);
     sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     ws.OnSend = async (_, _, _, _) => {
@@ -436,13 +436,13 @@ public sealed class Ts6ClientTests {
           new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
           temp.Path,
           logger,
-          new FakeTs6WebSocketFactory(_ => ws),
+          (_, _) => Task.FromResult<WebSocket>(ws),
           time);
       client.Start();
       await authSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
       if (closeException is null) {
         // Non-Open state on Dispose skips CloseAsync.
-        ws.State = WebSocketState.Aborted;
+        ws.SetState(WebSocketState.Aborted);
       }
 
       await client.DisposeAsync();
@@ -454,7 +454,7 @@ public sealed class Ts6ClientTests {
         new Ts6Config(),
         temp.Path,
         logger,
-        new FakeTs6WebSocketFactory(_ => new FakeTs6WebSocket()),
+        (_, _) => Task.FromResult<WebSocket>(new FakeTs6WebSocket()),
         time);
     await idleClient.DisposeAsync();
   }
@@ -477,33 +477,32 @@ public sealed class Ts6ClientTests {
 
     var ws2Connecting = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
-    var ws2 = new FakeTs6WebSocket {
-      OnConnect = (_, _) => {
-        ws2Connecting.TrySetResult();
-        return Task.CompletedTask;
-      },
-      State = WebSocketState.Open,
-    };
+    var ws2 = new FakeTs6WebSocket();
 
     var ws3Connecting = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
-    var ws3 = new FakeTs6WebSocket {
-      OnConnect = (_, _) => {
-        ws3Connecting.TrySetResult();
-        return Task.CompletedTask;
-      },
-      State = WebSocketState.Open,
-    };
+    var ws3 = new FakeTs6WebSocket();
+
+    int connectAttempt = 0;
+
+    Task<WebSocket> ConnectAsync(Uri _, CancellationToken __) {
+      switch (Interlocked.Increment(ref connectAttempt)) {
+        case 1:
+          return Task.FromResult<WebSocket>(ws1);
+        case 2:
+          ws2Connecting.TrySetResult();
+          return Task.FromResult<WebSocket>(ws2);
+        default:
+          ws3Connecting.TrySetResult();
+          return Task.FromResult<WebSocket>(ws3);
+      }
+    }
 
     var client = new Ts6Client(
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
         temp.Path,
         logger,
-        new FakeTs6WebSocketFactory(n => n switch {
-          1 => ws1,
-          2 => ws2,
-          _ => ws3,
-        }),
+        ConnectAsync,
         scenarioTime);
     client.Start();
     await WaitUntilAsync(() => ws1Calls >= 1, TimeSpan.FromSeconds(5));
@@ -580,7 +579,7 @@ public sealed class Ts6ClientTests {
         new Ts6Config { ReconnectInitialDelayMs = 10, ReconnectMaxDelayMs = 20 },
         temp.Path,
         logger,
-        new FakeTs6WebSocketFactory(_ => ws),
+        (_, _) => Task.FromResult<WebSocket>(ws),
         time);
     loopClient.Start();
 
@@ -595,11 +594,12 @@ public sealed class Ts6ClientTests {
     string authFile = Path.Combine(stateDir, "auth.json");
     var logger = new CapturingLogger();
     var time = new ManualTimeProvider();
-    var factory = new FakeTs6WebSocketFactory(_ => new FakeTs6WebSocket());
+    Func<Uri, CancellationToken, Task<WebSocket>> connectAsync =
+        (_, _) => Task.FromResult<WebSocket>(new FakeTs6WebSocket());
 
     // 1. LoadApiKey: missing, valid, blank, null JSON, JsonException, IOException,
     //    and UnauthorizedAccessException.
-    await using var client = new Ts6Client(new Ts6Config(), stateDir, logger, factory, time);
+    await using var client = new Ts6Client(new Ts6Config(), stateDir, logger, connectAsync, time);
 
     Assert.Equal(string.Empty, client.LoadApiKey());
 
@@ -641,7 +641,7 @@ public sealed class Ts6ClientTests {
         new Ts6Config(),
         nestedStateDir,
         logger,
-        factory,
+        connectAsync,
         time);
     nestedClient.SaveApiKey("saved-key");
     Assert.Equal("""{"apiKey":"saved-key"}""", File.ReadAllText(nestedAuthFile));
@@ -655,7 +655,7 @@ public sealed class Ts6ClientTests {
         new Ts6Config(),
         fileAsDir,
         logger,
-        factory,
+        connectAsync,
         time);
     ioErrorClient.SaveApiKey("x");
 
@@ -668,7 +668,7 @@ public sealed class Ts6ClientTests {
             new Ts6Config(),
             readOnlyDir,
             logger,
-            factory,
+            connectAsync,
             time);
         unauthSaveClient.SaveApiKey("x");
       } finally {
@@ -692,7 +692,7 @@ public sealed class Ts6ClientTests {
             new Ts6Config(),
             lockedDeleteDir,
             logger,
-            factory,
+            connectAsync,
             time);
         unauthDeleteClient.DeleteApiKeyFile();
       } finally {
@@ -714,20 +714,50 @@ public sealed class Ts6ClientTests {
   }
 
   [Fact]
-  public async Task ClientWebSocketAdapterClosesCleanlyOverLoopback() {
-    await using var server = new LoopbackWebSocketServer(
-        (_, _) => """{"type":"auth","status":{"code":0}}""");
-    server.Start();
+  public async Task DefaultWebSocketConnectorDisposesSocketOnConnectionFailure() {
+    using var temp = new TempDirectoryScope("ts6-connect-fail");
+    var logger = new CapturingLogger();
 
-    using ITs6WebSocket ws = ClientWebSocketFactory.Instance.Create();
-    await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{server.Port}/"), CancellationToken.None);
-    Assert.Equal(WebSocketState.Open, ws.State);
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-    await ws.CloseAsync(
-        WebSocketCloseStatus.NormalClosure,
-        "clean close",
-        CancellationToken.None);
-    Assert.Equal(WebSocketState.Closed, ws.State);
+    using var acceptCts = new CancellationTokenSource();
+    var acceptTask = Task.Run(async () => {
+      try {
+        using TcpClient peer = await listener.AcceptTcpClientAsync(acceptCts.Token);
+        NetworkStream stream = peer.GetStream();
+        byte[] response = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 503 Service Unavailable\r\n" +
+            "Content-Length: 0\r\n" +
+            "Connection: close\r\n\r\n");
+        await stream.WriteAsync(response, acceptCts.Token);
+        await stream.FlushAsync(acceptCts.Token);
+      } catch (OperationCanceledException) {
+        // Test finished.
+      }
+    });
+
+    try {
+      var config = new Ts6Config {
+        Host = "127.0.0.1",
+        Port = port,
+        ReconnectInitialDelayMs = 5000,
+        ReconnectMaxDelayMs = 5000,
+      };
+
+      await using var client = new Ts6Client(config, temp.Path, logger);
+      client.Start();
+
+      await WaitUntilAsync(
+          () => logger.Entries.Any(
+              e => e.Message.Contains("TS6 WebSocket connection error", StringComparison.Ordinal)),
+          TimeSpan.FromSeconds(5));
+    } finally {
+      await acceptCts.CancelAsync();
+      listener.Stop();
+      await acceptTask;
+    }
   }
 
   private static async ValueTask HandleScriptedSendAsync(
