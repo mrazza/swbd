@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Net.WebSockets;
-using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -26,12 +25,7 @@ public sealed class Ts6Client : ITs6Client {
   private readonly string _authFilePath;
   private readonly ILogger _logger;
   private readonly ITs6WebSocketFactory _webSocketFactory;
-  private readonly ITs6FileSystem _fileSystem;
   private readonly TimeProvider _timeProvider;
-  [SupportedOSPlatformGuard("linux")]
-  [SupportedOSPlatformGuard("macos")]
-  [SupportedOSPlatformGuard("freebsd")]
-  private readonly bool _applyUnixFileMode;
   private readonly SemaphoreSlim _sendLock = new(1, 1);
   private readonly CancellationTokenSource _cts = new();
   private readonly TaskCompletionSource _sendsDrained =
@@ -57,9 +51,7 @@ public sealed class Ts6Client : ITs6Client {
           stateDirectory,
           logger,
           ClientWebSocketFactory.Instance,
-          SystemTs6FileSystem.Instance,
-          TimeProvider.System,
-          OperatingSystem.IsLinux() | OperatingSystem.IsMacOS() | OperatingSystem.IsFreeBSD()) {
+          TimeProvider.System) {
   }
 
   internal Ts6Client(
@@ -67,16 +59,12 @@ public sealed class Ts6Client : ITs6Client {
       string stateDirectory,
       ILogger logger,
       ITs6WebSocketFactory webSocketFactory,
-      ITs6FileSystem fileSystem,
-      TimeProvider timeProvider,
-      bool applyUnixFileMode) {
+      TimeProvider timeProvider) {
     _config = config;
     _authFilePath = Path.Combine(stateDirectory, "auth.json");
     _logger = logger;
     _webSocketFactory = webSocketFactory;
-    _fileSystem = fileSystem;
     _timeProvider = timeProvider;
-    _applyUnixFileMode = applyUnixFileMode;
     _apiKey = LoadApiKey();
   }
 
@@ -202,6 +190,71 @@ public sealed class Ts6Client : ITs6Client {
 
     _cts.Dispose();
     _sendLock.Dispose();
+  }
+
+  internal string LoadApiKey() {
+    try {
+      if (!File.Exists(_authFilePath)) {
+        return string.Empty;
+      }
+
+      string json = File.ReadAllText(_authFilePath);
+      AuthFileData? data = JsonSerializer.Deserialize<AuthFileData>(json, _jsonOptions);
+      return string.IsNullOrWhiteSpace(data?.ApiKey) ? string.Empty : data.ApiKey;
+    } catch (Exception ex) when (
+        ex is IOException or UnauthorizedAccessException or JsonException) {
+      Log.FailedToReadAuthFile(_logger, _authFilePath, ex.Message);
+      return string.Empty;
+    }
+  }
+
+  internal void SaveApiKey(string apiKey) {
+    try {
+      string? dir = Path.GetDirectoryName(_authFilePath);
+      if (!string.IsNullOrEmpty(dir)) {
+        Directory.CreateDirectory(dir);
+      }
+
+      var data = new AuthFileData {
+        ApiKey = apiKey,
+      };
+      string json = JsonSerializer.Serialize(data, _jsonOptions);
+
+      var options = new FileStreamOptions {
+        Mode = FileMode.Create,
+        Access = FileAccess.Write,
+        Share = FileShare.None,
+      };
+
+      if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+        options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+      }
+
+      using (var stream = new FileStream(_authFilePath, options))
+      using (var writer = new StreamWriter(
+          stream,
+          new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))) {
+        writer.Write(json);
+      }
+
+      if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) {
+        File.SetUnixFileMode(
+            _authFilePath,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite);
+      }
+    } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+      Log.FailedToPersistAuthFile(_logger, _authFilePath, ex.Message);
+    }
+  }
+
+  internal void DeleteApiKeyFile() {
+    try {
+      if (File.Exists(_authFilePath)) {
+        File.Delete(_authFilePath);
+      }
+    } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+      Log.FailedToRemoveAuthFile(_logger, _authFilePath, ex.Message);
+    }
   }
 
   private async Task RunLoopAsync(CancellationToken cancellationToken) {
@@ -406,71 +459,6 @@ public sealed class Ts6Client : ITs6Client {
     } catch (JsonException ex) {
       Log.IgnoredInvalidJson(_logger, ex.Message);
       return (false, false, false);
-    }
-  }
-
-  internal string LoadApiKey() {
-    try {
-      if (!_fileSystem.Exists(_authFilePath)) {
-        return string.Empty;
-      }
-
-      string json = _fileSystem.ReadAllText(_authFilePath);
-      AuthFileData? data = JsonSerializer.Deserialize<AuthFileData>(json, _jsonOptions);
-      return string.IsNullOrWhiteSpace(data?.ApiKey) ? string.Empty : data.ApiKey;
-    } catch (Exception ex) when (
-        ex is IOException or UnauthorizedAccessException or JsonException) {
-      Log.FailedToReadAuthFile(_logger, _authFilePath, ex.Message);
-      return string.Empty;
-    }
-  }
-
-  internal void SaveApiKey(string apiKey) {
-    try {
-      string? dir = Path.GetDirectoryName(_authFilePath);
-      if (!string.IsNullOrEmpty(dir)) {
-        _fileSystem.CreateDirectory(dir);
-      }
-
-      var data = new AuthFileData {
-        ApiKey = apiKey,
-      };
-      string json = JsonSerializer.Serialize(data, _jsonOptions);
-
-      var options = new FileStreamOptions {
-        Mode = FileMode.Create,
-        Access = FileAccess.Write,
-        Share = FileShare.None,
-      };
-
-      if (_applyUnixFileMode) {
-        options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-      }
-
-      using (Stream stream = _fileSystem.OpenWrite(_authFilePath, options))
-      using (var writer = new StreamWriter(
-          stream,
-          new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))) {
-        writer.Write(json);
-      }
-
-      if (_applyUnixFileMode) {
-        _fileSystem.SetUnixFileMode(
-            _authFilePath,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite);
-      }
-    } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
-      Log.FailedToPersistAuthFile(_logger, _authFilePath, ex.Message);
-    }
-  }
-
-  internal void DeleteApiKeyFile() {
-    try {
-      if (_fileSystem.Exists(_authFilePath)) {
-        _fileSystem.Delete(_authFilePath);
-      }
-    } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
-      Log.FailedToRemoveAuthFile(_logger, _authFilePath, ex.Message);
     }
   }
 }

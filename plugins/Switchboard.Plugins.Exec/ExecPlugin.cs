@@ -12,20 +12,9 @@ namespace Switchboard.Plugins.Exec;
 /// </summary>
 public sealed class ExecPlugin : IHotkeyPlugin {
   private static readonly Version _version =
-      ResolveVersion(typeof(ExecPlugin).Assembly.GetName().Version);
+      typeof(ExecPlugin).Assembly.GetName().Version ?? new Version(0, 1, 0);
 
   private readonly IProcessRunner _processRunner;
-
-  /// <summary>
-  /// Initializes a new instance of <see cref="ExecPlugin"/>.
-  /// </summary>
-  public ExecPlugin()
-      : this(SystemProcessRunner.Instance) {
-  }
-
-  internal ExecPlugin(IProcessRunner processRunner) {
-    _processRunner = processRunner;
-  }
 
   /// <inheritdoc />
   public string Id => "exec";
@@ -38,6 +27,17 @@ public sealed class ExecPlugin : IHotkeyPlugin {
 
   private ExecConfig _config = new();
   private ILogger _logger = NullLogger.Instance;
+
+  /// <summary>
+  /// Initializes a new instance of <see cref="ExecPlugin"/>.
+  /// </summary>
+  public ExecPlugin()
+      : this(SystemProcessRunner.Instance) {
+  }
+
+  internal ExecPlugin(IProcessRunner processRunner) {
+    _processRunner = processRunner;
+  }
 
   /// <inheritdoc />
   public Task InitializeAsync(
@@ -271,9 +271,6 @@ public sealed class ExecPlugin : IHotkeyPlugin {
       process.Dispose();
     }
   }
-
-  internal static Version ResolveVersion(Version? assemblyVersion) =>
-      assemblyVersion ?? new Version(0, 1, 0);
 
   private static bool TryParseEnum<TEnum>(string value, out TEnum parsed)
       where TEnum : struct, Enum {

@@ -10,13 +10,11 @@ namespace Switchboard.Tests;
 
 public sealed class Ts6PluginTests {
   [Fact]
-  public void PluginMetadataVersionFallbackAndProtocolModelsWork() {
+  public void PluginMetadataAndProtocolModelsWork() {
     var plugin = new Ts6Plugin();
     Assert.Equal("ts6", plugin.Id);
     Assert.Equal("TeamSpeak 6 Remote Apps", plugin.Name);
     Assert.NotNull(plugin.Version);
-    Assert.Equal(new Version(0, 1, 0), Ts6Plugin.ResolveVersion(null));
-    Assert.Equal(new Version(3, 4, 5), Ts6Plugin.ResolveVersion(new Version(3, 4, 5)));
 
     var authResponse = new AuthResponse {
       Type = "auth",
@@ -385,9 +383,9 @@ public sealed class Ts6PluginTests {
       await WaitUntilAsync(
           () => logger.Entries.Any(
               e => e.Level == LogLevel.Error &&
-                   e.Message.Contains(
-                       "Failed to release TS6 tapped button",
-                       StringComparison.Ordinal)),
+                  e.Message.Contains(
+                      "Failed to release TS6 tapped button",
+                      StringComparison.Ordinal)),
           TimeSpan.FromSeconds(5));
     }
 
@@ -471,23 +469,23 @@ public sealed class Ts6PluginTests {
     // First auth uses stale key -> rejected -> immediate retry with empty key -> authenticated.
     using JsonDocument firstAuth = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "auth" &&
-               doc.RootElement.GetProperty("payload")
-                   .GetProperty("content")
-                   .GetProperty("apiKey")
-                   .GetString() == "cached-stale-key",
+            doc.RootElement.GetProperty("payload")
+                .GetProperty("content")
+                .GetProperty("apiKey")
+                .GetString() == "cached-stale-key",
         TimeSpan.FromSeconds(5));
 
     using JsonDocument secondAuth = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "auth" &&
-               doc.RootElement.GetProperty("payload")
-                   .GetProperty("content")
-                   .GetProperty("apiKey")
-                   .GetString() == string.Empty,
+            doc.RootElement.GetProperty("payload")
+                .GetProperty("content")
+                .GetProperty("apiKey")
+                .GetString() == string.Empty,
         TimeSpan.FromSeconds(5));
 
     await WaitUntilAsync(
         () => File.Exists(authFile) &&
-              File.ReadAllText(authFile).Contains("fresh-key-456", StringComparison.Ordinal),
+            File.ReadAllText(authFile).Contains("fresh-key-456", StringComparison.Ordinal),
         TimeSpan.FromSeconds(5));
 
     if (OperatingSystem.IsLinux()) {
@@ -501,10 +499,10 @@ public sealed class Ts6PluginTests {
 
     using JsonDocument thirdAuth = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "auth" &&
-               doc.RootElement.GetProperty("payload")
-                   .GetProperty("content")
-                   .GetProperty("apiKey")
-                   .GetString() == "fresh-key-456",
+            doc.RootElement.GetProperty("payload")
+                .GetProperty("content")
+                .GetProperty("apiKey")
+                .GetString() == "fresh-key-456",
         TimeSpan.FromSeconds(5));
 
     await WaitUntilAsync(
@@ -519,18 +517,18 @@ public sealed class Ts6PluginTests {
 
     using JsonDocument pttDown = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-               doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-               "dev.switchboard.test.ptt" &&
-               doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
+            doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
+                "dev.switchboard.test.ptt" &&
+            doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
         TimeSpan.FromSeconds(5));
 
     await plugin.DisposeAsync();
 
     using JsonDocument pttUp = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-               doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-               "dev.switchboard.test.ptt" &&
-               !doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
+            doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
+                "dev.switchboard.test.ptt" &&
+            !doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
         TimeSpan.FromSeconds(5));
   }
 

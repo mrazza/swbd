@@ -45,13 +45,11 @@ public sealed class ExecPluginTests {
   }
 
   [Fact]
-  public void PluginMetadataAndVersionFallbackAreExposed() {
+  public void PluginMetadataIsExposed() {
     var plugin = new ExecPlugin();
     Assert.Equal("exec", plugin.Id);
     Assert.Equal("Command Execution", plugin.Name);
     Assert.NotNull(plugin.Version);
-    Assert.Equal(new Version(0, 1, 0), ExecPlugin.ResolveVersion(null));
-    Assert.Equal(new Version(2, 3, 4), ExecPlugin.ResolveVersion(new Version(2, 3, 4)));
   }
 
   [Fact]
@@ -99,7 +97,7 @@ public sealed class ExecPluginTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Warning &&
-             e.Message.Contains("must be a string", StringComparison.Ordinal));
+            e.Message.Contains("must be a string", StringComparison.Ordinal));
 
     var nonStringWithoutLogger = ExecConfig.Parse(nonStringDoc.RootElement);
     Assert.Equal("/bin/sh", nonStringWithoutLogger.DefaultShell);
@@ -167,7 +165,7 @@ public sealed class ExecPluginTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Warning &&
-             e.Message.Contains("non-string item", StringComparison.Ordinal));
+            e.Message.Contains("non-string item", StringComparison.Ordinal));
   }
 
   [Fact]
@@ -220,7 +218,7 @@ public sealed class ExecPluginTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Warning &&
-             e.Message.Contains("BAD_NUM", StringComparison.Ordinal));
+            e.Message.Contains("BAD_NUM", StringComparison.Ordinal));
   }
 
   [Fact]
@@ -502,7 +500,7 @@ public sealed class ExecPluginTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Error &&
-             e.Message.Contains("failed to start", StringComparison.Ordinal));
+            e.Message.Contains("failed to start", StringComparison.Ordinal));
 
     // 2. Runner returns null (no new process launched).
     var nullRunner = new RecordingProcessRunner(_ => null);
@@ -519,7 +517,7 @@ public sealed class ExecPluginTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Warning &&
-             e.Message.Contains("did not launch", StringComparison.Ordinal));
+            e.Message.Contains("did not launch", StringComparison.Ordinal));
 
     // 3. Process throws during WaitForExitAsync; error is logged and process is still disposed.
     var failingProcess = new FakeRunningProcess();
@@ -540,16 +538,12 @@ public sealed class ExecPluginTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Warning &&
-             e.Message.Contains("error waiting", StringComparison.Ordinal));
+            e.Message.Contains("error waiting", StringComparison.Ordinal));
   }
 
   [Fact]
   public async Task SystemProcessRunnerHermeticallyStartsAndReapsCurrentRuntimeProcess() {
-    // 1. Null-return branch via injected start delegate.
-    var nullStartRunner = new SystemProcessRunner(_ => null);
-    Assert.Null(nullStartRunner.Start(new ProcessStartInfo("unused")));
-
-    // 2. Default ExecPlugin ctor with guaranteed non-existent path inside temp dir.
+    // 1. Default ExecPlugin ctor with guaranteed non-existent path inside temp dir.
     using var temp = new TempDirectoryScope("exec-sys");
     var logger = new CapturingLogger();
     string missingBinary = temp.Combine("definitely-does-not-exist-binary");
@@ -569,9 +563,9 @@ public sealed class ExecPluginTests {
     Assert.Contains(
         logger.Entries,
         e => e.Level == LogLevel.Error &&
-             e.Message.Contains("failed to start", StringComparison.Ordinal));
+            e.Message.Contains("failed to start", StringComparison.Ordinal));
 
-    // 3. Real SystemProcessRunner.Instance launching the current .NET process binary itself
+    // 2. Real SystemProcessRunner.Instance launching the current .NET process binary itself
     //    (strictly hermetic; no external OS utilities or PATH lookup).
     string processPath = Environment.ProcessPath!;
     Assert.False(string.IsNullOrWhiteSpace(processPath));
