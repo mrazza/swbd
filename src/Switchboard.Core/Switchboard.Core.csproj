@@ -2,8 +2,12 @@
   <PropertyGroup>
     <RootNamespace>Switchboard.Core</RootNamespace>
   </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Switchboard.Abstractions\Switchboard.Abstractions.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="Switchboard.Tests" />
   </ItemGroup>
 </Project>

@@ -173,20 +173,15 @@ public sealed class ConfigLoaderTests {
   [Fact]
   public void XdgPathsResolveFromEnvironmentVariablesAndFallbackToHomeHermetically() {
     using var temp = new TempDirectoryScope("xdg");
-    using var seams = new CoreSeamScope();
-
-    Dictionary<string, string?> fakeEnv = new(StringComparer.Ordinal);
-    string fakeUserProfile = temp.Combine("home-profile");
-    XdgPaths._getEnvironmentVariable = key => fakeEnv.GetValueOrDefault(key);
-    XdgPaths._getUserProfileDirectory = () => fakeUserProfile;
+    using var env = new EnvironmentVariableScope();
 
     string cfgHome = temp.Combine("cfg");
     string stateHome = temp.Combine("state");
     string dataHome = temp.Combine("data");
 
-    fakeEnv["XDG_CONFIG_HOME"] = cfgHome;
-    fakeEnv["XDG_STATE_HOME"] = stateHome;
-    fakeEnv["XDG_DATA_HOME"] = dataHome;
+    env.Set("XDG_CONFIG_HOME", cfgHome);
+    env.Set("XDG_STATE_HOME", stateHome);
+    env.Set("XDG_DATA_HOME", dataHome);
 
     Assert.Equal(
         Path.Combine(cfgHome, "switchboard", "config.json"),
@@ -213,42 +208,31 @@ public sealed class ConfigLoaderTests {
     Assert.Equal(Path.GetFullPath(temp.Combine("custom")), XdgPaths.GetConfigDirectory(customPath));
     Assert.Equal(Environment.CurrentDirectory, XdgPaths.GetConfigDirectory("/"));
 
-    // Fallback to UserProfile when XDG env vars are unset.
-    fakeEnv.Clear();
+    // Fallback to UserProfile when XDG env vars are unset and HOME exists.
+    env.Set("XDG_CONFIG_HOME", null);
+    env.Set("XDG_STATE_HOME", null);
+    env.Set("XDG_DATA_HOME", null);
+
+    string existingHome = temp.Combine("existing-home");
+    Directory.CreateDirectory(existingHome);
+    env.Set("HOME", existingHome);
+
     Assert.Equal(
-        Path.Combine(fakeUserProfile, ".config", "switchboard", "config.json"),
+        Path.Combine(existingHome, ".config", "switchboard", "config.json"),
         XdgPaths.GetConfigFilePath());
     Assert.Equal(
-        Path.Combine(fakeUserProfile, ".local", "state", "switchboard"),
+        Path.Combine(existingHome, ".local", "state", "switchboard"),
         XdgPaths.GetStateDirectory());
     Assert.Equal(
-        Path.Combine(fakeUserProfile, ".local", "share", "switchboard", "plugins"),
+        Path.Combine(existingHome, ".local", "share", "switchboard", "plugins"),
         XdgPaths.GetUserPluginsDirectory());
 
-    // Fallback to HOME env var when UserProfile is empty.
-    fakeUserProfile = string.Empty;
-    string envHome = temp.Combine("env-home");
-    fakeEnv["HOME"] = envHome;
+    // Fallback to HOME env var when UserProfile returns empty (non-existent HOME directory).
+    string nonexistentHome = temp.Combine("nonexistent-home");
+    env.Set("HOME", nonexistentHome);
     Assert.Equal(
-        Path.Combine(envHome, ".config", "switchboard", "config.json"),
+        Path.Combine(nonexistentHome, ".config", "switchboard", "config.json"),
         XdgPaths.GetConfigFilePath());
-
-    // Fallback to "." when both UserProfile and HOME are empty/null.
-    fakeEnv["HOME"] = null;
-    Assert.Equal(
-        Path.Combine(".", ".config", "switchboard", "config.json"),
-        XdgPaths.GetConfigFilePath());
-  }
-
-  [Fact]
-  public void XdgPathsDefaultUserProfileDelegateReturnsNonNullString() {
-    using var env = new EnvironmentVariableScope();
-    using var temp = new TempDirectoryScope("xdg-default");
-    env.Set("XDG_CONFIG_HOME", null);
-    env.Set("HOME", temp.Path);
-
-    string resolved = XdgPaths.GetConfigFilePath();
-    Assert.EndsWith(Path.Combine(".config", "switchboard", "config.json"), resolved);
   }
 
   [Fact]

@@ -54,7 +54,7 @@ public static class ConfigValidator {
       if (string.IsNullOrWhiteSpace(binding.Plugin)) {
         errors.Add($"Binding {label} must have a non-empty 'plugin'.");
       } else if (normalizedAvailablePlugins is not null &&
-                 !normalizedAvailablePlugins.Contains(binding.Plugin)) {
+          !normalizedAvailablePlugins.Contains(binding.Plugin)) {
         errors.Add($"Binding {label} references unknown plugin '{binding.Plugin}'.");
       }
 

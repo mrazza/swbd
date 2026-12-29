@@ -47,102 +47,161 @@ jobs:
       - name: Verify minimum test coverage (>= 70%)
         run: |
           rm -rf coverage
-          dotnet test Switchboard.sln --configuration Debug --no-restore --collect:"XPlat Code Coverage" --results-directory coverage
+          dotnet test Switchboard.sln --configuration Debug --no-restore \
+            --collect:"XPlat Code Coverage" --results-directory coverage
           python3 - <<'EOF'
+          """Verify per-assembly and total Cobertura coverage thresholds."""
+
           import glob
           import re
           import sys
-          import xml.etree.ElementTree as ET
+          from xml.etree import ElementTree
 
-          min_coverage = 70.0
-          expected = [
+          MIN_COVERAGE = 70.0
+          EXPECTED_ASSEMBLIES = (
               "Switchboard.Abstractions",
               "Switchboard.Core",
               "Switchboard.Input.Linux",
               "Switchboard.Plugins.Exec",
               "Switchboard.Plugins.Ts6",
               "swbd",
-          ]
-
-          reports = sorted(glob.glob("coverage/*/coverage.cobertura.xml"))
-          if len(reports) != 1:
-              sys.exit(f"Expected exactly 1 coverage report, found {len(reports)}: {reports}")
-
-          root = ET.parse(reports[0]).getroot()
-          packages = {pkg.attrib["name"]: pkg for pkg in root.findall("./packages/package")}
-
-          missing = [name for name in expected if name not in packages]
-          if missing:
-              sys.exit(f"Missing expected assemblies in coverage report: {', '.join(missing)}")
-
-          failed = False
-          print(f"{'Assembly':<28} {'Lines':>20} {'Branches':>18}")
-          print("-" * 68)
-
-          for name in sorted(packages):
-              pkg = packages[name]
-              lines_covered = lines_valid = 0
-              branches_covered = branches_valid = 0
-              missed_lines = []
-              missed_branches = []
-
-              for cls in pkg.findall("./classes/class"):
-                  filename = cls.attrib.get("filename", "")
-                  for line in cls.findall("./lines/line"):
-                      number = line.attrib["number"]
-                      hits = int(line.attrib["hits"])
-                      lines_valid += 1
-                      if hits > 0:
-                          lines_covered += 1
-                      else:
-                          missed_lines.append(f"{filename}:{number}")
-
-                      if line.attrib.get("branch", "").lower() == "true":
-                          cond = line.attrib.get("condition-coverage", "")
-                          match = re.search(r"\((\d+)/(\d+)\)", cond)
-                          if not match:
-                              sys.exit(f"Could not parse condition-coverage '{cond}' at {filename}:{number}")
-                          bc, bv = int(match.group(1)), int(match.group(2))
-                          branches_covered += bc
-                          branches_valid += bv
-                          if bc != bv:
-                              missed_branches.append(f"{filename}:{number} ({bc}/{bv})")
-
-              line_pct = (100.0 * lines_covered / lines_valid) if lines_valid > 0 else 0.0
-              branch_pct = (100.0 * branches_covered / branches_valid) if branches_valid > 0 else 100.0
-              print(
-                  f"{name:<28} {lines_covered:>5}/{lines_valid:<5} ({line_pct:5.1f}%) "
-                  f"{branches_covered:>4}/{branches_valid:<4} ({branch_pct:5.1f}%)"
-              )
-
-              if lines_valid == 0 or line_pct < min_coverage or branch_pct < min_coverage:
-                  failed = True
-                  print(
-                      f"  BELOW {min_coverage:.0f}% THRESHOLD: "
-                      f"lines={line_pct:.1f}%, branches={branch_pct:.1f}%"
-                  )
-                  for item in missed_lines[:20]:
-                      print(f"  MISSED LINE: {item}")
-                  for item in missed_branches[:20]:
-                      print(f"  MISSED BRANCH: {item}")
-
-          root_lc = int(root.attrib["lines-covered"])
-          root_lv = int(root.attrib["lines-valid"])
-          root_bc = int(root.attrib["branches-covered"])
-          root_bv = int(root.attrib["branches-valid"])
-          root_line_pct = (100.0 * root_lc / root_lv) if root_lv > 0 else 0.0
-          root_branch_pct = (100.0 * root_bc / root_bv) if root_bv > 0 else 100.0
-          print("-" * 68)
-          print(
-              f"{'TOTAL':<28} {root_lc:>5}/{root_lv:<5} ({root_line_pct:5.1f}%) "
-              f"{root_bc:>4}/{root_bv:<4} ({root_branch_pct:5.1f}%)"
           )
 
-          if root_lv == 0 or root_line_pct < min_coverage or root_branch_pct < min_coverage:
-              failed = True
 
-          if failed:
-              sys.exit(
-                  f"Coverage gate failed: minimum {min_coverage:.0f}% line and branch coverage required."
+          def main() -> None:
+              """Parse Cobertura XML and enforce minimum coverage."""
+              reports = sorted(glob.glob("coverage/*/coverage.cobertura.xml"))
+              if len(reports) != 1:
+                  sys.exit(
+                      f"Expected exactly 1 coverage report, found "
+                      f"{len(reports)}: {reports}"
+                  )
+
+              root = ElementTree.parse(reports[0]).getroot()
+              packages = {
+                  pkg.attrib["name"]: pkg
+                  for pkg in root.findall("./packages/package")
+              }
+
+              missing = [
+                  name for name in EXPECTED_ASSEMBLIES if name not in packages
+              ]
+              if missing:
+                  sys.exit(
+                      "Missing expected assemblies in coverage report: "
+                      f"{', '.join(missing)}"
+                  )
+
+              failed = False
+              print(f"{'Assembly':<28} {'Lines':>20} {'Branches':>18}")
+              print("-" * 68)
+
+              for name in sorted(packages):
+                  pkg = packages[name]
+                  lines_covered = 0
+                  lines_valid = 0
+                  branches_covered = 0
+                  branches_valid = 0
+                  missed_lines = []
+                  missed_branches = []
+
+                  for cls in pkg.findall("./classes/class"):
+                      filename = cls.attrib.get("filename", "")
+                      for line in cls.findall("./lines/line"):
+                          number = line.attrib["number"]
+                          hits = int(line.attrib["hits"])
+                          lines_valid += 1
+                          if hits > 0:
+                              lines_covered += 1
+                          else:
+                              missed_lines.append(f"{filename}:{number}")
+
+                          if line.attrib.get("branch", "").lower() == "true":
+                              cond = line.attrib.get("condition-coverage", "")
+                              match = re.search(r"\((\d+)/(\d+)\)", cond)
+                              if not match:
+                                  sys.exit(
+                                      f"Could not parse condition-coverage "
+                                      f"'{cond}' at {filename}:{number}"
+                                  )
+                              covered_branches = int(match.group(1))
+                              valid_branches = int(match.group(2))
+                              branches_covered += covered_branches
+                              branches_valid += valid_branches
+                              if covered_branches != valid_branches:
+                                  missed_branches.append(
+                                      f"{filename}:{number} "
+                                      f"({covered_branches}/{valid_branches})"
+                                  )
+
+                  line_pct = (
+                      100.0 * lines_covered / lines_valid
+                      if lines_valid > 0
+                      else 0.0
+                  )
+                  branch_pct = (
+                      100.0 * branches_covered / branches_valid
+                      if branches_valid > 0
+                      else 100.0
+                  )
+                  print(
+                      f"{name:<28} {lines_covered:>5}/{lines_valid:<5} "
+                      f"({line_pct:5.1f}%) "
+                      f"{branches_covered:>4}/{branches_valid:<4} "
+                      f"({branch_pct:5.1f}%)"
+                  )
+
+                  if (
+                      lines_valid == 0
+                      or line_pct < MIN_COVERAGE
+                      or branch_pct < MIN_COVERAGE
+                  ):
+                      failed = True
+                      print(
+                          f"  BELOW {MIN_COVERAGE:.0f}% THRESHOLD: "
+                          f"lines={line_pct:.1f}%, branches={branch_pct:.1f}%"
+                      )
+                      for item in missed_lines[:20]:
+                          print(f"  MISSED LINE: {item}")
+                      for item in missed_branches[:20]:
+                          print(f"  MISSED BRANCH: {item}")
+
+              total_lines_covered = int(root.attrib["lines-covered"])
+              total_lines_valid = int(root.attrib["lines-valid"])
+              total_branches_covered = int(root.attrib["branches-covered"])
+              total_branches_valid = int(root.attrib["branches-valid"])
+              total_line_pct = (
+                  100.0 * total_lines_covered / total_lines_valid
+                  if total_lines_valid > 0
+                  else 0.0
               )
+              total_branch_pct = (
+                  100.0 * total_branches_covered / total_branches_valid
+                  if total_branches_valid > 0
+                  else 100.0
+              )
+              print("-" * 68)
+              print(
+                  f"{'TOTAL':<28} {total_lines_covered:>5}/"
+                  f"{total_lines_valid:<5} ({total_line_pct:5.1f}%) "
+                  f"{total_branches_covered:>4}/{total_branches_valid:<4} "
+                  f"({total_branch_pct:5.1f}%)"
+              )
+
+              if (
+                  total_lines_valid == 0
+                  or total_line_pct < MIN_COVERAGE
+                  or total_branch_pct < MIN_COVERAGE
+              ):
+                  failed = True
+
+              if failed:
+                  sys.exit(
+                      f"Coverage gate failed: minimum {MIN_COVERAGE:.0f}% "
+                      "line and branch coverage required."
+                  )
+
+
+          if __name__ == "__main__":
+              main()
           EOF

@@ -6,11 +6,6 @@ namespace Switchboard.Core.Config;
 public static class XdgPaths {
   private const string _appDirectoryName = "switchboard";
 
-  internal static Func<string, string?> _getEnvironmentVariable =
-      Environment.GetEnvironmentVariable;
-  internal static Func<string> _getUserProfileDirectory =
-      static () => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-
   /// <summary>
   /// Returns the resolved path to <c>config.json</c> or <paramref name="overridePath"/>.
   /// </summary>
@@ -63,14 +58,14 @@ public static class XdgPaths {
   }
 
   private static string GetXdgBaseDirectory(string envVariable, params string[] fallbackSegments) {
-    string? envValue = _getEnvironmentVariable(envVariable);
+    string? envValue = Environment.GetEnvironmentVariable(envVariable);
     if (!string.IsNullOrWhiteSpace(envValue)) {
       return Path.GetFullPath(envValue);
     }
 
-    string home = _getUserProfileDirectory();
+    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     if (string.IsNullOrWhiteSpace(home)) {
-      home = _getEnvironmentVariable("HOME") ?? ".";
+      home = Environment.GetEnvironmentVariable("HOME") ?? ".";
     }
 
     string[] paths = new string[fallbackSegments.Length + 1];

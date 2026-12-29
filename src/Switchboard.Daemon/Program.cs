@@ -13,25 +13,19 @@ namespace Switchboard.Daemon;
 internal static class Program {
   private const string _executableName = "swbd";
 
-  internal static TextWriter _output = Console.Out;
-  internal static TextWriter _error = Console.Error;
-  internal static Func<ILoggerFactory, string, IInputProvider> _createInputProvider =
-      CreateDefaultInputProvider;
-  internal static Func<PosixSignal, Action<PosixSignalContext>, IDisposable>
-      _createPosixSignalRegistration = PosixSignalRegistration.Create;
-  internal static Func<LogLevel, ILoggerFactory> _createLoggerFactory = CreateLoggerFactory;
-
   public static async Task<int> Main(string[] args) {
     RootCommand rootCommand = BuildRootCommand();
     InvocationConfiguration invocationConfig = new() {
       ProcessTerminationTimeout = TimeSpan.FromSeconds(5),
-      Output = _output,
-      Error = _error,
     };
     return await rootCommand.Parse(args).InvokeAsync(invocationConfig).ConfigureAwait(false);
   }
 
-  internal static RootCommand BuildRootCommand() {
+  internal static RootCommand BuildRootCommand(
+      Func<ILoggerFactory, string, IInputProvider>? createInputProvider = null) {
+    Func<ILoggerFactory, string, IInputProvider> providerFactory =
+        createInputProvider ?? CreateDefaultInputProvider;
+
     var rootCommand = new RootCommand("Switchboard (swbd) - global hotkey daemon for Linux");
 
     rootCommand.Options.OfType<VersionOption>().First().Aliases.Add("-v");
@@ -43,6 +37,7 @@ internal static class Program {
     rootCommand.SetAction((parseResult, cancellationToken) => RunDaemonAsync(
         parseResult.GetValue(rootConfigOption),
         parseResult.GetValue(rootLogLevelOption),
+        providerFactory,
         cancellationToken));
 
     Option<string?> runConfigOption = CreateConfigOption();
@@ -53,6 +48,7 @@ internal static class Program {
     runCommand.SetAction((parseResult, cancellationToken) => RunDaemonAsync(
         parseResult.GetValue(runConfigOption),
         parseResult.GetValue(runLogLevelOption),
+        providerFactory,
         cancellationToken));
 
     Option<string?> deviceOption = CreateDeviceOption();
@@ -62,16 +58,22 @@ internal static class Program {
     inspectCommand.Options.Add(deviceOption);
     inspectCommand.SetAction((parseResult, cancellationToken) => RunInspectAsync(
         parseResult.GetValue(deviceOption),
+        providerFactory,
+        parseResult.InvocationConfiguration.Output,
         cancellationToken));
 
     var devicesCommand = new Command("devices", "List discovered /dev/input/event* devices");
-    devicesCommand.SetAction(_ => RunDevices());
+    devicesCommand.SetAction((parseResult, _) => RunDevicesAsync(
+        providerFactory,
+        parseResult.InvocationConfiguration.Output));
 
     Option<string?> validateConfigOption = CreateConfigOption();
     var validateCommand = new Command("validate", "Validate configuration and plugin availability");
     validateCommand.Options.Add(validateConfigOption);
     validateCommand.SetAction(parseResult => RunValidate(
-        parseResult.GetValue(validateConfigOption)));
+        parseResult.GetValue(validateConfigOption),
+        parseResult.InvocationConfiguration.Output,
+        parseResult.InvocationConfiguration.Error));
 
     rootCommand.Subcommands.Add(runCommand);
     rootCommand.Subcommands.Add(inspectCommand);
@@ -115,6 +117,15 @@ internal static class Program {
         level = LogLevel.Information;
         return false;
     }
+  }
+
+  internal static IInputProvider CreateDefaultInputProvider(
+      ILoggerFactory loggerFactory,
+      string loggerCategory) {
+    ILogger logger = string.Equals(loggerCategory, _executableName, StringComparison.Ordinal)
+        ? loggerFactory.CreateLogger<LinuxEvdevInputProvider>()
+        : loggerFactory.CreateLogger(loggerCategory);
+    return new LinuxEvdevInputProvider(logger);
   }
 
   private static ILoggerFactory CreateLoggerFactory(LogLevel minLevel) {
@@ -178,36 +189,22 @@ internal static class Program {
     return option;
   }
 
-  private static IInputProvider CreateDefaultInputProvider(
-      ILoggerFactory loggerFactory,
-      string loggerCategory) {
-    ILogger logger = string.Equals(loggerCategory, _executableName, StringComparison.Ordinal)
-        ? loggerFactory.CreateLogger<LinuxEvdevInputProvider>()
-        : loggerFactory.CreateLogger(loggerCategory);
-    return new LinuxEvdevInputProvider(logger);
-  }
-
-  private static IDisposable RegisterPosixSighup(Action onSighup) {
-    return _createPosixSignalRegistration(
-        PosixSignal.SIGHUP,
-        ctx => {
-          ctx.Cancel = true;
-          onSighup();
-        });
-  }
-
   private static async Task<int> RunDaemonAsync(
       string? configPath,
       LogLevel logLevel,
+      Func<ILoggerFactory, string, IInputProvider> createInputProvider,
       CancellationToken cancellationToken) {
-    using ILoggerFactory loggerFactory = _createLoggerFactory(logLevel);
+    using ILoggerFactory loggerFactory = CreateLoggerFactory(logLevel);
     ILogger logger = loggerFactory.CreateLogger(_executableName);
-    await using IInputProvider inputProvider = _createInputProvider(
-        loggerFactory,
-        _executableName);
+    await using IInputProvider inputProvider = createInputProvider(loggerFactory, _executableName);
     await using var host = new DaemonHost(inputProvider, configPath, loggerFactory);
 
-    using IDisposable sighupRegistration = RegisterPosixSighup(host.RequestReload);
+    using var sighupRegistration = PosixSignalRegistration.Create(
+        PosixSignal.SIGHUP,
+        ctx => {
+          ctx.Cancel = true;
+          host.RequestReload();
+        });
 
     try {
       await host.RunAsync(cancellationToken).ConfigureAwait(false);
@@ -222,12 +219,14 @@ internal static class Program {
 
   private static async Task<int> RunInspectAsync(
       string? deviceFilter,
+      Func<ILoggerFactory, string, IInputProvider> createInputProvider,
+      TextWriter output,
       CancellationToken cancellationToken) {
-    using ILoggerFactory loggerFactory = _createLoggerFactory(LogLevel.Warning);
+    using ILoggerFactory loggerFactory = CreateLoggerFactory(LogLevel.Warning);
     ILogger logger = loggerFactory.CreateLogger("inspect");
-    await using IInputProvider inputProvider = _createInputProvider(loggerFactory, "inspect");
+    await using IInputProvider inputProvider = createInputProvider(loggerFactory, "inspect");
 
-    _output.WriteLine(
+    output.WriteLine(
         deviceFilter is null
             ? "Inspecting input events (Ctrl+C to stop)..."
             : $"Inspecting input events matching '{deviceFilter}' (Ctrl+C to stop)...");
@@ -249,7 +248,7 @@ internal static class Program {
               EvdevKeyMap.TryGetEvdevName(code, out evdevName);
             }
 
-            _output.WriteLine(
+            output.WriteLine(
                 $"[{ev.Type,-7}] Key={ev.Key,-14} Evdev={evdevName,-16} " +
                 $"Device=\"{ev.DeviceName}\" ({ev.DeviceId})");
             return false;
@@ -264,45 +263,47 @@ internal static class Program {
     }
   }
 
-  private static int RunDevices() {
-    using ILoggerFactory loggerFactory = _createLoggerFactory(LogLevel.Warning);
-    IInputProvider inputProvider = _createInputProvider(loggerFactory, "devices");
+  private static async Task<int> RunDevicesAsync(
+      Func<ILoggerFactory, string, IInputProvider> createInputProvider,
+      TextWriter output) {
+    using ILoggerFactory loggerFactory = CreateLoggerFactory(LogLevel.Warning);
+    await using IInputProvider inputProvider = createInputProvider(loggerFactory, "devices");
     IReadOnlyList<InputDeviceInfo> devices = inputProvider.EnumerateDevices();
 
     if (devices.Count == 0) {
-      _output.WriteLine("No /dev/input/event* input devices found.");
+      output.WriteLine("No /dev/input/event* input devices found.");
       return 0;
     }
 
     foreach (InputDeviceInfo device in devices) {
       if (device.IsAccessible) {
-        _output.WriteLine(
+        output.WriteLine(
             $"{device.Path}  \"{device.Name}\"  " +
             $"[keyboard={device.HasKeyboardKeys}, mouse={device.HasMouseButtons}, " +
             $"keys={device.SupportedKeys.Count}]");
       } else if (device.HasKeyboardKeys || device.HasMouseButtons) {
-        _output.WriteLine(
+        output.WriteLine(
             $"{device.Path}  \"{device.Name}\"  " +
             $"[keyboard={device.HasKeyboardKeys}, mouse={device.HasMouseButtons}, " +
             $"keys={device.SupportedKeys.Count}, permission denied]");
       } else {
-        _output.WriteLine($"{device.Path}  \"{device.Name}\"  [permission denied]");
+        output.WriteLine($"{device.Path}  \"{device.Name}\"  [permission denied]");
       }
     }
 
     return 0;
   }
 
-  private static int RunValidate(string? configPath) {
+  private static int RunValidate(string? configPath, TextWriter output, TextWriter error) {
     string resolvedPath = XdgPaths.GetConfigFilePath(configPath);
-    using ILoggerFactory loggerFactory = _createLoggerFactory(LogLevel.Warning);
+    using ILoggerFactory loggerFactory = CreateLoggerFactory(LogLevel.Warning);
     ILogger logger = loggerFactory.CreateLogger("validate");
 
     SwitchboardConfig config;
     try {
       config = ConfigLoader.LoadFromFile(resolvedPath);
     } catch (Exception ex) {
-      _error.WriteLine($"Error loading configuration '{resolvedPath}': {ex.Message}");
+      error.WriteLine($"Error loading configuration '{resolvedPath}': {ex.Message}");
       return 1;
     }
 
@@ -315,20 +316,20 @@ internal static class Program {
     ValidationResult validation = ConfigValidator.Validate(config, availablePlugins);
 
     foreach (string warning in validation.Warnings) {
-      _error.WriteLine($"Warning: {warning}");
+      error.WriteLine($"Warning: {warning}");
     }
 
-    foreach (string error in validation.Errors) {
-      _error.WriteLine($"Error: {error}");
+    foreach (string errorMessage in validation.Errors) {
+      error.WriteLine($"Error: {errorMessage}");
     }
 
     if (!validation.IsValid) {
-      _error.WriteLine(
+      error.WriteLine(
           $"Configuration '{resolvedPath}' is invalid ({validation.Errors.Count} error(s)).");
       return 1;
     }
 
-    _output.WriteLine(
+    output.WriteLine(
         $"Configuration '{resolvedPath}' is valid " +
         $"({config.Bindings.Count} binding(s), {availablePlugins.Count} plugin(s) available).");
     return 0;
@@ -340,6 +341,6 @@ internal static class Program {
     }
 
     return ev.DeviceId.Equals(deviceFilter, StringComparison.OrdinalIgnoreCase) ||
-           ev.DeviceName.Contains(deviceFilter, StringComparison.OrdinalIgnoreCase);
+        ev.DeviceName.Contains(deviceFilter, StringComparison.OrdinalIgnoreCase);
   }
 }

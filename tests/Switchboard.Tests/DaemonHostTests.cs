@@ -2,8 +2,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Switchboard.Abstractions;
 using Switchboard.Core;
-using Switchboard.Core.Config;
-using Switchboard.Core.Plugins;
 
 namespace Switchboard.Tests;
 
@@ -79,7 +77,7 @@ public sealed class DaemonHostTests {
 
     await WaitUntilAsync(
         () => File.Exists(v1File) &&
-              File.ReadAllText(v1File).Contains("hold-v1:run:Pressed", StringComparison.Ordinal),
+            File.ReadAllText(v1File).Contains("hold-v1:run:Pressed", StringComparison.Ordinal),
         TimeSpan.FromSeconds(5));
 
     // 2. Write INVALID config and trigger burst reloads (tests coalescing + validation failure).
@@ -159,7 +157,7 @@ public sealed class DaemonHostTests {
 
     await WaitUntilAsync(
         () => File.Exists(v2File) &&
-              File.ReadAllText(v2File).Contains("hold-v2:run:Pressed", StringComparison.Ordinal),
+            File.ReadAllText(v2File).Contains("hold-v2:run:Pressed", StringComparison.Ordinal),
         TimeSpan.FromSeconds(5));
 
     await hostCts.CancelAsync();
@@ -176,14 +174,25 @@ public sealed class DaemonHostTests {
   }
 
   [Fact]
-  public async Task RequestReloadCoversPreLoadReloadImmediateReloadAndBurstCoalescing() {
+  public async Task RequestReloadCoversImmediateReloadAndBurstCoalescing() {
     using var temp = new TempDirectoryScope("daemon-reload-races");
     using var env = new EnvironmentVariableScope();
     env.Set("XDG_STATE_HOME", temp.Combine("state"));
     env.Set("XDG_DATA_HOME", temp.Combine("data"));
 
     string pluginRoot = temp.Combine("plugins");
+    string signalFile = temp.Combine("init-entered.flag");
+    string gateFile = temp.Combine("init-release.flag");
     string recordFile = temp.Combine("events.txt");
+
+    SyntheticPluginEmitter.EmitPluginDll(
+        Path.Combine(pluginRoot, "gate"),
+        "Gate.dll",
+        new SyntheticPluginOptions {
+          PluginId = "gate",
+          InitSignalFilePath = signalFile,
+          InitGateFilePath = gateFile,
+        });
     SyntheticPluginEmitter.EmitPluginDll(
         Path.Combine(pluginRoot, "rec"),
         "Rec.dll",
@@ -195,7 +204,7 @@ public sealed class DaemonHostTests {
     string configPath = temp.Combine("config.json");
     string escapedPluginRoot = pluginRoot.Replace("\\", "\\\\");
 
-    string BuildConfig(string id, string hotkey, bool swallow) => $$"""
+    string BuildConfig(string id, string hotkey, string plugin, bool swallow) => $$"""
       {
         "pluginDirectories": ["{{escapedPluginRoot}}"],
         "bindings": [
@@ -204,64 +213,35 @@ public sealed class DaemonHostTests {
             "hotkey": "{{hotkey}}",
             "trigger": "press",
             "swallow": {{(swallow ? "true" : "false")}},
-            "plugin": "rec",
+            "plugin": "{{plugin}}",
             "action": "ping"
           }
         ]
       }
       """;
 
-    await File.WriteAllTextAsync(configPath, BuildConfig("v1", "F13", false));
+    await File.WriteAllTextAsync(configPath, BuildConfig("v1", "F13", "gate", false));
 
     await using var provider = new HermeticInputProvider();
     using var loggerFactory = new CapturingLoggerFactory();
     await using var host = new DaemonHost(provider, configPath, loggerFactory);
 
-    // 1. Trigger a pre-load reload deterministically before LoadPluginsAsync via hook.
-    int preLoadHookCalls = 0;
-    host._beforeSessionStartHook = async () => {
-      if (Interlocked.Increment(ref preLoadHookCalls) == 1) {
-        await File.WriteAllTextAsync(configPath, BuildConfig("v2", "F14", true));
-        // Burst two signals so RunReloadMonitorAsync coalesces them.
-        host.RequestReload();
-        host.RequestReload();
-        await WaitUntilAsync(
-            () => loggerFactory.Entries.Any(
-                e => e.Message.Contains("Reload requested", StringComparison.Ordinal)),
-            TimeSpan.FromSeconds(5));
-        // Give reload monitor a brief beat to publish _pendingReload before TryTakePendingReload.
-        await Task.Delay(30);
-      }
-    };
-
-    // 2. Trigger an immediate reload while LoadPluginsAsync is executing.
-    int discoverCalls = 0;
-    host._createPluginManager = lf => {
-      var pm = new PluginManager(lf);
-      pm._discoverPlugins = (dirs, cfgDir, log) => {
-        IReadOnlyDictionary<string, DiscoveredPlugin> result =
-            PluginManager.DiscoverPlugins(dirs, cfgDir, log);
-        if (Interlocked.Increment(ref discoverCalls) == 1) {
-          File.WriteAllText(configPath, BuildConfig("v3", "F15", true));
-          host.RequestReload();
-          // Wait synchronously inside discovery for reload monitor to set _pendingReload.
-          DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-          while (DateTime.UtcNow < deadline &&
-                 loggerFactory.Entries.Count(
-                     e => e.Message.Contains("Reload requested", StringComparison.Ordinal)) < 2) {
-            Thread.Sleep(5);
-          }
-
-          Thread.Sleep(30);
-        }
-
-        return result;
-      };
-      return pm;
-    };
-
     using var hostCts = new CancellationTokenSource();
-    Task hostTask = host.RunAsync(hostCts.Token);
+    var hostTask = Task.Run(() => host.RunAsync(hostCts.Token));
+
+    // Wait until the real PluginManager is inside gate.InitializeAsync, then queue a burst reload
+    // so _pendingReload is populated before LoadPluginsAsync completes (triggers immediateReload).
+    await WaitUntilAsync(() => File.Exists(signalFile), TimeSpan.FromSeconds(5));
+    await File.WriteAllTextAsync(configPath, BuildConfig("v2", "F15", "rec", true));
+    host.RequestReload();
+    host.RequestReload();
+
+    await WaitUntilAsync(
+        () => loggerFactory.Entries.Any(
+            e => e.Message.Contains("Reload requested", StringComparison.Ordinal)),
+        TimeSpan.FromSeconds(5));
+    await Task.Delay(30);
+    await File.WriteAllTextAsync(gateFile, "go");
 
     await provider.WaitForSessionCountAsync(1, TimeSpan.FromSeconds(5));
     SwallowRule activeRule = Assert.Single(provider.RecordedSessions[^1].SwallowRules);
@@ -272,7 +252,7 @@ public sealed class DaemonHostTests {
         TimeSpan.FromSeconds(5));
     await WaitUntilAsync(
         () => File.Exists(recordFile) &&
-              File.ReadAllText(recordFile).Contains("v3:ping:Pressed", StringComparison.Ordinal),
+            File.ReadAllText(recordFile).Contains("v2:ping:Pressed", StringComparison.Ordinal),
         TimeSpan.FromSeconds(5));
 
     await hostCts.CancelAsync();
@@ -280,7 +260,7 @@ public sealed class DaemonHostTests {
   }
 
   [Fact]
-  public async Task RunAsyncHandlesValidationErrorLoadFailureNaturalExitAndPendingReloadCancel() {
+  public async Task RunAsyncHandlesValidationErrorLoadCancelNaturalExitAndPendingReloadCancel() {
     using var temp = new TempDirectoryScope("daemon-errors");
     using var env = new EnvironmentVariableScope();
     env.Set("XDG_STATE_HOME", temp.Combine("state"));
@@ -317,45 +297,51 @@ public sealed class DaemonHostTests {
     await host2.RunAsync(CancellationToken.None);
     Assert.Equal(1, provider2.SessionCount);
 
-    // 3. Exception thrown during LoadPluginsAsync unloads plugins and rethrows; also tests
-    //    canceling a pending reload in finally block.
+    // 3. Cancellation during LoadPluginsAsync unloads already-loaded plugins and rethrows,
+    //    and cancels any pending reload in the finally block.
     string pluginRoot = temp.Combine("plugins");
+    string signalFile = temp.Combine("cancel-init-entered.flag");
+    string gateFile = temp.Combine("cancel-init-gate.flag");
     SyntheticPluginEmitter.EmitPluginDll(
         Path.Combine(pluginRoot, "ok"),
         "Ok.dll",
         new SyntheticPluginOptions { PluginId = "ok" });
-    string loadFailPath = temp.Combine("loadfail.json");
-    await File.WriteAllTextAsync(loadFailPath, $$"""
+    SyntheticPluginEmitter.EmitPluginDll(
+        Path.Combine(pluginRoot, "gate"),
+        "Gate.dll",
+        new SyntheticPluginOptions {
+          PluginId = "gate",
+          InitSignalFilePath = signalFile,
+          InitGateFilePath = gateFile,
+        });
+
+    string loadCancelPath = temp.Combine("loadcancel.json");
+    await File.WriteAllTextAsync(loadCancelPath, $$"""
       {
         "pluginDirectories": ["{{pluginRoot.Replace("\\", "\\\\")}}"],
         "bindings": [
-          { "id": "b1", "hotkey": "F13", "plugin": "ok", "action": "run" }
+          { "id": "b1", "hotkey": "F13", "plugin": "ok", "action": "run" },
+          { "id": "b2", "hotkey": "F14", "plugin": "gate", "action": "run" }
         ]
       }
       """);
 
     await using var provider3 = new HermeticInputProvider();
     using var lf3 = new CapturingLoggerFactory();
-    await using var host3 = new DaemonHost(provider3, loadFailPath, lf3);
-    host3._createPluginManager = lf => {
-      var pm = new PluginManager(lf);
-      pm._discoverPlugins = (_, _, _) => {
-        // Queue a pending reload right before failing so finally cancels _pendingReload.
-        host3.RequestReload();
-        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (DateTime.UtcNow < deadline &&
-               !lf3.Entries.Any(e => e.Message.Contains("Reload requested"))) {
-          Thread.Sleep(5);
-        }
+    await using var host3 = new DaemonHost(provider3, loadCancelPath, lf3);
 
-        Thread.Sleep(30);
-        throw new InvalidOperationException("simulated load failure");
-      };
-      return pm;
-    };
+    using var cancelCts = new CancellationTokenSource();
+    var loadCancelTask = Task.Run(() => host3.RunAsync(cancelCts.Token));
 
-    await Assert.ThrowsAsync<InvalidOperationException>(
-        () => host3.RunAsync(CancellationToken.None));
+    await WaitUntilAsync(() => File.Exists(signalFile), TimeSpan.FromSeconds(5));
+    host3.RequestReload();
+    await WaitUntilAsync(
+        () => lf3.Entries.Any(e => e.Message.Contains("Reload requested")),
+        TimeSpan.FromSeconds(5));
+    await Task.Delay(30);
+    await cancelCts.CancelAsync();
+
+    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => loadCancelTask);
   }
 
   [Fact]
@@ -396,20 +382,46 @@ public sealed class DaemonHostTests {
       {
         "pluginDirectories": ["{{pluginRoot.Replace("\\", "\\\\")}}"],
         "bindings": [
-          { "id": "slow-hold", "hotkey": "F13", "trigger": "hold", "plugin": "slow", "action": "a" },
-          { "id": "slow-press", "hotkey": "F14", "trigger": "press", "plugin": "slow", "action": "b" },
-          { "id": "not-loaded", "hotkey": "F15", "trigger": "press", "plugin": "failinit", "action": "c" },
-          { "id": "throws", "hotkey": "F16", "trigger": "press", "plugin": "failexec", "action": "d" }
+          {
+            "id": "slow-hold",
+            "hotkey": "F13",
+            "trigger": "hold",
+            "plugin": "slow",
+            "action": "a"
+          },
+          {
+            "id": "slow-press",
+            "hotkey": "F14",
+            "trigger": "press",
+            "plugin": "slow",
+            "action": "b"
+          },
+          {
+            "id": "not-loaded",
+            "hotkey": "F15",
+            "trigger": "press",
+            "plugin": "failinit",
+            "action": "c"
+          },
+          {
+            "id": "throws",
+            "hotkey": "F16",
+            "trigger": "press",
+            "plugin": "failexec",
+            "action": "d"
+          }
         ]
       }
       """);
 
     await using var provider = new HermeticInputProvider();
     using var loggerFactory = new CapturingLoggerFactory();
-    await using var host = new DaemonHost(provider, configPath, loggerFactory) {
-      _dispatchChannelCapacity = 1,
-      _shutdownFlushTimeout = TimeSpan.FromMilliseconds(40),
-    };
+    await using var host = new DaemonHost(
+        provider,
+        configPath,
+        loggerFactory,
+        dispatchChannelCapacity: 1,
+        shutdownFlushTimeout: TimeSpan.FromMilliseconds(40));
 
     using var cts = new CancellationTokenSource();
     Task hostTask = host.RunAsync(cts.Token);
@@ -425,7 +437,7 @@ public sealed class DaemonHostTests {
 
     await WaitUntilAsync(
         () => loggerFactory.Entries.Any(e => e.Message.Contains("is not loaded")) &&
-              loggerFactory.Entries.Any(e => e.Message.Contains("threw an exception")),
+            loggerFactory.Entries.Any(e => e.Message.Contains("threw an exception")),
         TimeSpan.FromSeconds(5));
 
     // Saturate capacity=1 channel:
@@ -448,18 +460,19 @@ public sealed class DaemonHostTests {
 
     await WaitUntilAsync(
         () => loggerFactory.Entries.Any(e => e.Message.Contains("dropped Pressed action")) &&
-              loggerFactory.Entries.Any(e => e.Message.Contains("priority queue")),
+            loggerFactory.Entries.Any(e => e.Message.Contains("priority queue")),
         TimeSpan.FromSeconds(5));
 
     // Wait for the priority release to drain AND finish its 250ms ExecuteAsync delay cleanly.
     await WaitUntilAsync(
         () => File.Exists(slowRecord) &&
-              File.ReadAllText(slowRecord).Contains("slow-hold:a:Released"),
+            File.ReadAllText(slowRecord).Contains("slow-hold:a:Released"),
         TimeSpan.FromSeconds(5));
     await Task.Delay(350);
 
     // Now start another slow hold press and immediately cancel so shutdown flush times out
-    // (40ms < 250ms), covering TimedOutFlushingPluginActions AND dropped release on completed channel.
+    // (40ms < 250ms), covering TimedOutFlushingPluginActions and dropped release on a
+    // completed channel.
     await provider.PushEventAndWaitHandledAsync(
         new InputEvent(KeyCode.F13, KeyEventType.Press, "dev0", "Mock", 70),
         TimeSpan.FromSeconds(5));

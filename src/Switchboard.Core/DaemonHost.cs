@@ -25,15 +25,11 @@ public sealed class DaemonHost : IAsyncDisposable {
   private readonly string _configPath;
   private readonly ILoggerFactory _loggerFactory;
   private readonly ILogger _logger;
+  private readonly int _dispatchChannelCapacity;
+  private readonly TimeSpan _shutdownFlushTimeout;
   private readonly SemaphoreSlim _reloadSignal = new(0);
   private readonly Lock _reloadSignalLock = new();
   private readonly Lock _sessionLock = new();
-
-  internal int _dispatchChannelCapacity = _defaultDispatchChannelCapacity;
-  internal TimeSpan _shutdownFlushTimeout = _defaultShutdownFlushTimeout;
-  internal Func<ILoggerFactory, PluginManager> _createPluginManager =
-      static loggerFactory => new PluginManager(loggerFactory);
-  internal Func<Task>? _beforeSessionStartHook;
 
   private CancellationTokenSource? _activeSessionCts;
   private PendingReload? _pendingReload;
@@ -45,12 +41,28 @@ public sealed class DaemonHost : IAsyncDisposable {
   public DaemonHost(
       IInputProvider inputProvider,
       string? configPath = null,
-      ILoggerFactory? loggerFactory = null) {
+      ILoggerFactory? loggerFactory = null)
+      : this(
+          inputProvider,
+          configPath,
+          loggerFactory,
+          _defaultDispatchChannelCapacity,
+          _defaultShutdownFlushTimeout) {
+  }
+
+  internal DaemonHost(
+      IInputProvider inputProvider,
+      string? configPath,
+      ILoggerFactory? loggerFactory,
+      int dispatchChannelCapacity,
+      TimeSpan shutdownFlushTimeout) {
     ArgumentNullException.ThrowIfNull(inputProvider);
     _inputProvider = inputProvider;
     _configPath = XdgPaths.GetConfigFilePath(configPath);
     _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
     _logger = _loggerFactory.CreateLogger<DaemonHost>();
+    _dispatchChannelCapacity = dispatchChannelCapacity;
+    _shutdownFlushTimeout = shutdownFlushTimeout;
   }
 
   /// <summary>
@@ -78,20 +90,7 @@ public sealed class DaemonHost : IAsyncDisposable {
 
     try {
       while (!cancellationToken.IsCancellationRequested) {
-        if (_beforeSessionStartHook is not null) {
-          await _beforeSessionStartHook().ConfigureAwait(false);
-        }
-
-        PendingReload? preLoadReload = TryTakePendingReload();
-        if (preLoadReload is not null) {
-          currentConfig = preLoadReload.Config;
-          configDirectory = preLoadReload.ConfigDirectory;
-          preLoadReload.AppliedSignal.TrySetResult();
-          Log.ReloadingConfigAndPlugins(_logger);
-          continue;
-        }
-
-        PluginManager pluginManager = _createPluginManager(_loggerFactory);
+        var pluginManager = new PluginManager(_loggerFactory);
         try {
           await pluginManager.LoadPluginsAsync(currentConfig, configDirectory, cancellationToken)
               .ConfigureAwait(false);

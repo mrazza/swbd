@@ -1,7 +1,8 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using System.Text.Json;
-using Microsoft.Extensions.Logging.Abstractions;
 using Switchboard.Abstractions;
 using Switchboard.Core.Config;
 using Switchboard.Core.Plugins;
@@ -188,7 +189,6 @@ public sealed class PluginManagerTests {
   public void DiscoverPluginsHandlesSkippedFilesBadAssembliesReflectionErrorsAndIoFailures() {
     using var temp = new TempDirectoryScope("plugin-discovery-edges");
     using var env = new EnvironmentVariableScope();
-    using var seams = new CoreSeamScope();
     env.Set("XDG_DATA_HOME", temp.Combine("data"));
 
     string pluginRoot = temp.Combine("plugins");
@@ -229,7 +229,7 @@ public sealed class PluginManagerTests {
           IncludeNonPluginTypes = true,
         });
 
-    // 4. Subdir with assembly referencing a deleted dependency (triggers ReflectionTypeLoadException).
+    // 4. Subdir with assembly referencing a deleted dependency (ReflectionTypeLoadException).
     string tempDepDir = temp.Combine("temp-dep");
     string depDll = SyntheticPluginEmitter.EmitPlainLibraryDll(
         tempDepDir,
@@ -262,27 +262,40 @@ public sealed class PluginManagerTests {
         PluginManager.DiscoverPlugins([pluginRoot], temp.Path, null);
     Assert.True(foundNoLogger.ContainsKey("mixed-ok"));
 
-    // 5. Simulate Directory.GetDirectories and Directory.GetFiles errors via seams.
-    string failRoot = temp.Combine("fail-root");
-    string failSub = Path.Combine(failRoot, "sub");
-    Directory.CreateDirectory(failSub);
+    // 5. Exercise Directory.GetDirectories and Directory.GetFiles permission errors via chmod 000.
+    if (OperatingSystem.IsLinux() && !IsRunningAsRoot()) {
+      string failRoot = temp.Combine("fail-root");
+      string failSub = Path.Combine(failRoot, "sub");
+      Directory.CreateDirectory(failSub);
+      const UnixFileMode rwUserDir =
+          UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
-    PluginManager._getDirectories = path =>
-        path == failRoot ? throw new IOException("dir boom") : Directory.GetDirectories(path);
-    PluginManager.DiscoverPlugins([failRoot], temp.Path, logger);
-    PluginManager.DiscoverPlugins([failRoot], temp.Path, null);
-    Assert.Contains(
-        logger.Entries,
-        e => e.Message.Contains("Failed to enumerate plugin directory", StringComparison.Ordinal));
+      File.SetUnixFileMode(failRoot, UnixFileMode.None);
+      try {
+        PluginManager.DiscoverPlugins([failRoot], temp.Path, logger);
+        PluginManager.DiscoverPlugins([failRoot], temp.Path, null);
+      } finally {
+        File.SetUnixFileMode(failRoot, rwUserDir);
+      }
 
-    PluginManager._getDirectories = Directory.GetDirectories;
-    PluginManager._getFiles = (path, pattern, opt) =>
-        path == failSub ? throw new IOException("files boom") : Directory.GetFiles(path, pattern, opt);
-    PluginManager.DiscoverPlugins([failRoot], temp.Path, logger);
-    PluginManager.DiscoverPlugins([failRoot], temp.Path, null);
-    Assert.Contains(
-        logger.Entries,
-        e => e.Message.Contains("Failed to enumerate assemblies", StringComparison.Ordinal));
+      Assert.Contains(
+          logger.Entries,
+          e => e.Message.Contains(
+              "Failed to enumerate plugin directory",
+              StringComparison.Ordinal));
+
+      File.SetUnixFileMode(failSub, UnixFileMode.None);
+      try {
+        PluginManager.DiscoverPlugins([failRoot], temp.Path, logger);
+        PluginManager.DiscoverPlugins([failRoot], temp.Path, null);
+      } finally {
+        File.SetUnixFileMode(failSub, rwUserDir);
+      }
+
+      Assert.Contains(
+          logger.Entries,
+          e => e.Message.Contains("Failed to enumerate assemblies", StringComparison.Ordinal));
+    }
 
     Assert.Throws<ArgumentNullException>(() => PluginManager.DiscoverPlugins(null!));
     Assert.Throws<ArgumentNullException>(() => PluginManager.DiscoverAvailablePluginIds(null!));
@@ -321,11 +334,11 @@ public sealed class PluginManagerTests {
         Path.Combine(root, "plain"),
         "PlainOnly",
         "PlainHelper");
-    string initFailDisposeOkDll = SyntheticPluginEmitter.EmitPluginDll(
+    SyntheticPluginEmitter.EmitPluginDll(
         Path.Combine(root, "initfail"),
         "InitFail.dll",
         new SyntheticPluginOptions { PluginId = "init-fail", ThrowOnInit = true });
-    string initFailDisposeFailDll = SyntheticPluginEmitter.EmitPluginDll(
+    SyntheticPluginEmitter.EmitPluginDll(
         Path.Combine(root, "initfail2"),
         "InitFail2.dll",
         new SyntheticPluginOptions {
@@ -333,21 +346,21 @@ public sealed class PluginManagerTests {
           ThrowOnInit = true,
           ThrowOnDispose = true,
         });
-    string initUncanceledOcedDll = SyntheticPluginEmitter.EmitPluginDll(
+    SyntheticPluginEmitter.EmitPluginDll(
         Path.Combine(root, "initoce"),
         "InitOce.dll",
         new SyntheticPluginOptions {
           PluginId = "init-oce",
           ThrowOperationCanceledOnInit = true,
         });
-    string disposeFailDll = SyntheticPluginEmitter.EmitPluginDll(
+    SyntheticPluginEmitter.EmitPluginDll(
         Path.Combine(root, "disposefail"),
         "DisposeFail.dll",
         new SyntheticPluginOptions {
           PluginId = "dispose-fail",
           ThrowOnDispose = true,
         });
-    string cancelWaitDll = SyntheticPluginEmitter.EmitPluginDll(
+    SyntheticPluginEmitter.EmitPluginDll(
         Path.Combine(root, "cancelwait"),
         "CancelWait.dll",
         new SyntheticPluginOptions {
@@ -355,33 +368,15 @@ public sealed class PluginManagerTests {
           WaitForCancellationOnInit = true,
         });
 
-    string corruptDll = temp.Combine("corrupt-load.dll");
-    await File.WriteAllBytesAsync(corruptDll, [0x00, 0x01, 0x02, 0x03]);
-
-    Dictionary<string, DiscoveredPlugin> customDiscovered = new(StringComparer.OrdinalIgnoreCase) {
-      ["bad-type-name"] = new("bad-type-name", plainDll, "DoesNotExistType"),
-      ["not-a-plugin"] = new("not-a-plugin", plainDll, "PlainHelper"),
-      ["missing-file"] = new("missing-file", corruptDll, "Any"),
-      ["init-fail"] = new("init-fail", initFailDisposeOkDll, "SyntheticPlugin"),
-      ["init-fail-dispose-fail"] = new(
-          "init-fail-dispose-fail",
-          initFailDisposeFailDll,
-          "SyntheticPlugin"),
-      ["init-oce"] = new("init-oce", initUncanceledOcedDll, "SyntheticPlugin"),
-      ["dispose-fail"] = new("dispose-fail", disposeFailDll, "SyntheticPlugin"),
-      ["cancel-wait"] = new("cancel-wait", cancelWaitDll, "SyntheticPlugin"),
-    };
-    manager._discoverPlugins = (_, _, _) => customDiscovered;
-
-    var errorConfig = new SwitchboardConfig {
+    // Discover and load real synthetic plugins for not-found, init failure, dispose failure,
+    // and uncanceled OperationCanceledException.
+    var discoveredErrorConfig = new SwitchboardConfig {
+      PluginDirectories = [root],
       Plugins = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase) {
         ["dispose-fail"] = JsonElement.Parse("{}"),
       },
       Bindings = [
         new BindingConfig { Id = "b0", Hotkey = "F13", Plugin = "not-found", Action = "x" },
-        new BindingConfig { Id = "b1", Hotkey = "F14", Plugin = "bad-type-name", Action = "x" },
-        new BindingConfig { Id = "b2", Hotkey = "F15", Plugin = "not-a-plugin", Action = "x" },
-        new BindingConfig { Id = "b3", Hotkey = "F16", Plugin = "missing-file", Action = "x" },
         new BindingConfig { Id = "b4", Hotkey = "F17", Plugin = "init-fail", Action = "x" },
         new BindingConfig {
           Id = "b5",
@@ -393,7 +388,27 @@ public sealed class PluginManagerTests {
       ],
     };
 
-    await manager.LoadPluginsAsync(errorConfig, temp.Path);
+    await manager.LoadPluginsAsync(discoveredErrorConfig, temp.Path);
+
+    // Exercise the 3 TOCTOU LoadPluginInstance error paths via the internal overload.
+    string corruptDll = temp.Combine("corrupt-load.dll");
+    await File.WriteAllBytesAsync(corruptDll, [0x00, 0x01, 0x02, 0x03]);
+    Dictionary<string, DiscoveredPlugin> toctouDiscovered = new(StringComparer.OrdinalIgnoreCase) {
+      ["bad-type-name"] = new("bad-type-name", plainDll, "DoesNotExistType"),
+      ["not-a-plugin"] = new("not-a-plugin", plainDll, "PlainHelper"),
+      ["missing-file"] = new("missing-file", corruptDll, "Any"),
+    };
+    var toctouConfig = new SwitchboardConfig {
+      Bindings = [
+        new BindingConfig { Id = "b1", Hotkey = "F14", Plugin = "bad-type-name", Action = "x" },
+        new BindingConfig { Id = "b2", Hotkey = "F15", Plugin = "not-a-plugin", Action = "x" },
+        new BindingConfig { Id = "b3", Hotkey = "F16", Plugin = "missing-file", Action = "x" },
+      ],
+    };
+
+    await Assert.ThrowsAsync<ArgumentNullException>(
+        () => manager.LoadPluginsAsync(toctouConfig, temp.Path, discovered: null!));
+    await manager.LoadPluginsAsync(toctouConfig, temp.Path, toctouDiscovered);
 
     Assert.True(manager.TryGetPlugin("dispose-fail", out _));
     Assert.Contains(
@@ -421,6 +436,7 @@ public sealed class PluginManagerTests {
     // Cancellation during InitializeAsync disposes failed plugin and rethrows.
     using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
     var cancelConfig = new SwitchboardConfig {
+      PluginDirectories = [root],
       Bindings = [
         new BindingConfig { Id = "c1", Hotkey = "F13", Plugin = "cancel-wait", Action = "x" },
       ],
@@ -465,29 +481,46 @@ public sealed class PluginManagerTests {
 
     var ctx = new PluginLoadContext(mainDll);
     try {
-      // Null assembly name falls through shared check and returns null.
-      Assert.Null(ctx.ResolveAssembly(new AssemblyName()));
+      Assembly loadedMainAsm = ctx.LoadFromAssemblyPath(mainDll);
 
-      // Shared host assembly returns null so default ALC provides it.
-      Assert.Null(ctx.ResolveAssembly(typeof(IHotkeyPlugin).Assembly.GetName()));
+      // Shared host assembly falls back to the default ALC.
+      Assembly shared = ctx.LoadFromAssemblyName(typeof(IHotkeyPlugin).Assembly.GetName());
+      Assert.Same(typeof(IHotkeyPlugin).Assembly, shared);
 
-      // Unknown assembly returns null.
-      Assert.Null(ctx.ResolveAssembly(new AssemblyName("DoesNotExistAssembly")));
+      // Unknown assembly throws FileNotFoundException after Load returns null.
+      Assert.Throws<FileNotFoundException>(
+          () => ctx.LoadFromAssemblyName(new AssemblyName("DoesNotExistAssembly")));
 
       // Private dependency in deps.json resolves and loads into collectible context.
-      Assembly? dep = ctx.ResolveAssembly(new AssemblyName("PrivateDep"));
-      Assert.NotNull(dep);
+      Assembly dep = ctx.LoadFromAssemblyName(new AssemblyName("PrivateDep"));
       Assert.Equal("PrivateDep", dep.GetName().Name);
+      Assert.Same(ctx, AssemblyLoadContext.GetLoadContext(dep));
 
-      // Unknown unmanaged library returns nint.Zero.
-      Assert.Equal(nint.Zero, ctx.ResolveUnmanagedDll("nonexistent_native_lib"));
+      // Unknown unmanaged library returns false after LoadUnmanagedDll returns nint.Zero.
+      Assert.False(NativeLibrary.TryLoad("nonexistent_native_lib", loadedMainAsm, null, out _));
 
       // Known unmanaged library in deps.json resolves path and invokes LoadUnmanagedDllFromPath
       // (which throws because our dummy bytes are not a valid ELF shared library).
-      Assert.ThrowsAny<Exception>(() => ctx.ResolveUnmanagedDll("fakenative"));
+      Assert.Throws<DllNotFoundException>(
+          () => NativeLibrary.TryLoad("fakenative", loadedMainAsm, null, out _));
     } finally {
       ctx.Unload();
     }
+  }
+
+  private static bool IsRunningAsRoot() {
+    if (!OperatingSystem.IsLinux()) {
+      return false;
+    }
+
+    foreach (string line in File.ReadLines("/proc/self/status")) {
+      if (line.StartsWith("Uid:", StringComparison.Ordinal)) {
+        string[] parts = line.Split('\t', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length > 2 && parts[2] == "0";
+      }
+    }
+
+    return false;
   }
 
   [MethodImpl(MethodImplOptions.NoInlining)]

@@ -15,22 +15,14 @@ namespace Switchboard.Core.Plugins;
 public sealed class PluginManager : IAsyncDisposable {
   private sealed class LoadedPlugin(IHotkeyPlugin plugin, PluginLoadContext loadContext) {
     public IHotkeyPlugin Plugin { get; } = plugin;
+
     public PluginLoadContext LoadContext { get; } = loadContext;
   }
-
-  internal static Func<string, string[]> _getDirectories = Directory.GetDirectories;
-  internal static Func<string, string, SearchOption, string[]> _getFiles = Directory.GetFiles;
 
   private readonly ILoggerFactory _loggerFactory;
   private readonly ILogger _hostLogger;
   private readonly Dictionary<string, LoadedPlugin> _loadedPlugins = new(
       StringComparer.OrdinalIgnoreCase);
-
-  internal Func<
-      IEnumerable<string>,
-      string?,
-      ILogger?,
-      IReadOnlyDictionary<string, DiscoveredPlugin>> _discoverPlugins = DiscoverPlugins;
 
   /// <summary>Gets the identifiers of all currently loaded plugins.</summary>
   public IReadOnlyCollection<string> LoadedPluginIds => _loadedPlugins.Keys;
@@ -78,7 +70,7 @@ public sealed class PluginManager : IAsyncDisposable {
 
       string[] subdirs;
       try {
-        subdirs = _getDirectories(root);
+        subdirs = Directory.GetDirectories(root);
       } catch (Exception ex) {
         Log.FailedToEnumeratePluginDir(logger ?? NullLogger.Instance, root, ex.Message);
         continue;
@@ -89,7 +81,7 @@ public sealed class PluginManager : IAsyncDisposable {
       foreach (string subdir in subdirs) {
         string[] dllFiles;
         try {
-          dllFiles = _getFiles(subdir, "*.dll", SearchOption.TopDirectoryOnly);
+          dllFiles = Directory.GetFiles(subdir, "*.dll", SearchOption.TopDirectoryOnly);
         } catch (Exception ex) {
           Log.FailedToEnumerateAssemblies(logger ?? NullLogger.Instance, subdir, ex.Message);
           continue;
@@ -146,10 +138,76 @@ public sealed class PluginManager : IAsyncDisposable {
   /// <summary>
   /// Loads and initializes all plugins referenced by bindings or configuration sections.
   /// </summary>
-  public async Task LoadPluginsAsync(
+  public Task LoadPluginsAsync(
       SwitchboardConfig config,
       string configDirectory,
       CancellationToken cancellationToken = default) {
+    return LoadPluginsCoreAsync(
+        config,
+        configDirectory,
+        discoveredOverride: null,
+        cancellationToken);
+  }
+
+  /// <summary>
+  /// Retrieves a loaded plugin instance by case-insensitive ID.
+  /// </summary>
+  public bool TryGetPlugin(string pluginId, [NotNullWhen(true)] out IHotkeyPlugin? plugin) {
+    if (_loadedPlugins.TryGetValue(pluginId, out LoadedPlugin? loaded)) {
+      plugin = loaded.Plugin;
+      return true;
+    }
+
+    plugin = null;
+    return false;
+  }
+
+  /// <summary>
+  /// Disposes all loaded plugins and unloads their collectible assembly load contexts.
+  /// </summary>
+  public async Task UnloadAllAsync() {
+    if (_loadedPlugins.Count == 0) {
+      return;
+    }
+
+    LoadedPlugin?[] entries = [.. _loadedPlugins.Values];
+    _loadedPlugins.Clear();
+
+    for (int i = 0; i < entries.Length; i++) {
+      LoadedPlugin entry = entries[i]!;
+      entries[i] = null;
+
+      try {
+        await entry.Plugin.DisposeAsync().ConfigureAwait(false);
+      } catch (Exception ex) {
+        Log.ErrorDisposingPlugin(_hostLogger, ex, entry.Plugin.Id);
+      }
+
+      entry.LoadContext.Unload();
+    }
+
+    CollectUnloadedContexts();
+  }
+
+  /// <inheritdoc />
+  public async ValueTask DisposeAsync() {
+    await UnloadAllAsync().ConfigureAwait(false);
+  }
+
+  internal Task LoadPluginsAsync(
+      SwitchboardConfig config,
+      string configDirectory,
+      IReadOnlyDictionary<string, DiscoveredPlugin> discovered,
+      CancellationToken cancellationToken = default) {
+    ArgumentNullException.ThrowIfNull(discovered);
+    return LoadPluginsCoreAsync(config, configDirectory, discovered, cancellationToken);
+  }
+
+  private async Task LoadPluginsCoreAsync(
+      SwitchboardConfig config,
+      string configDirectory,
+      IReadOnlyDictionary<string, DiscoveredPlugin>? discoveredOverride,
+      CancellationToken cancellationToken) {
     ArgumentNullException.ThrowIfNull(config);
     ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
 
@@ -170,10 +228,8 @@ public sealed class PluginManager : IAsyncDisposable {
       return;
     }
 
-    IReadOnlyDictionary<string, DiscoveredPlugin> discovered = _discoverPlugins(
-        config.PluginDirectories,
-        configDirectory,
-        _hostLogger);
+    IReadOnlyDictionary<string, DiscoveredPlugin> discovered = discoveredOverride ??
+        DiscoverPlugins(config.PluginDirectories, configDirectory, _hostLogger);
 
     foreach (string neededId in neededIds) {
       cancellationToken.ThrowIfCancellationRequested();
@@ -225,51 +281,6 @@ public sealed class PluginManager : IAsyncDisposable {
     }
   }
 
-  /// <summary>
-  /// Retrieves a loaded plugin instance by case-insensitive ID.
-  /// </summary>
-  public bool TryGetPlugin(string pluginId, [NotNullWhen(true)] out IHotkeyPlugin? plugin) {
-    if (_loadedPlugins.TryGetValue(pluginId, out LoadedPlugin? loaded)) {
-      plugin = loaded.Plugin;
-      return true;
-    }
-
-    plugin = null;
-    return false;
-  }
-
-  /// <summary>
-  /// Disposes all loaded plugins and unloads their collectible assembly load contexts.
-  /// </summary>
-  public async Task UnloadAllAsync() {
-    if (_loadedPlugins.Count == 0) {
-      return;
-    }
-
-    LoadedPlugin?[] entries = [.. _loadedPlugins.Values];
-    _loadedPlugins.Clear();
-
-    for (int i = 0; i < entries.Length; i++) {
-      LoadedPlugin entry = entries[i]!;
-      entries[i] = null;
-
-      try {
-        await entry.Plugin.DisposeAsync().ConfigureAwait(false);
-      } catch (Exception ex) {
-        Log.ErrorDisposingPlugin(_hostLogger, ex, entry.Plugin.Id);
-      }
-
-      entry.LoadContext.Unload();
-    }
-
-    CollectUnloadedContexts();
-  }
-
-  /// <inheritdoc />
-  public async ValueTask DisposeAsync() {
-    await UnloadAllAsync().ConfigureAwait(false);
-  }
-
   private LoadedPlugin? LoadPluginInstance(DiscoveredPlugin info) {
     PluginLoadContext loadContext = new(info.AssemblyPath);
     try {
@@ -317,8 +328,8 @@ public sealed class PluginManager : IAsyncDisposable {
       }
 
       return new DiscoveredPlugin(instance.Id, dllPath, pluginType.FullName!);
-    } catch (Exception ex) when (ex is BadImageFormatException or FileLoadException
-                                     or ReflectionTypeLoadException or MissingMethodException) {
+    } catch (Exception ex) when (ex is BadImageFormatException or FileLoadException or
+        ReflectionTypeLoadException or MissingMethodException) {
       Log.SkippingAssemblyDuringDiscovery(logger ?? NullLogger.Instance, dllPath, ex.Message);
       return null;
     } catch (Exception ex) {
@@ -359,11 +370,11 @@ public sealed class PluginManager : IAsyncDisposable {
 
   private static bool ShouldSkipAssemblyFile(string fileName) {
     return fileName.Equals("Switchboard.Abstractions.dll", StringComparison.OrdinalIgnoreCase) ||
-           fileName.Equals("Switchboard.Core.dll", StringComparison.OrdinalIgnoreCase) ||
-           fileName.Equals(
-               "Microsoft.Extensions.Logging.Abstractions.dll",
-               StringComparison.OrdinalIgnoreCase) ||
-           fileName.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase);
+        fileName.Equals("Switchboard.Core.dll", StringComparison.OrdinalIgnoreCase) ||
+        fileName.Equals(
+            "Microsoft.Extensions.Logging.Abstractions.dll",
+            StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase);
   }
 
   [MethodImpl(MethodImplOptions.NoInlining)]
