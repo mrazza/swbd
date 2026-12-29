@@ -39,19 +39,9 @@ internal static class Program {
 
     rootCommand.Options.OfType<VersionOption>().First().Aliases.Add("-v");
 
-    Option<string?> rootConfigOption = CreateConfigOption();
-    Option<LogLevel> rootLogLevelOption = CreateLogLevelOption();
-    rootCommand.Options.Add(rootConfigOption);
-    rootCommand.Options.Add(rootLogLevelOption);
-    rootCommand.SetAction((parseResult, cancellationToken) => RunDaemonAsync(
-        parseResult.GetValue(rootConfigOption),
-        parseResult.GetValue(rootLogLevelOption),
-        providerFactory,
-        cancellationToken));
-
     Option<string?> runConfigOption = CreateConfigOption();
     Option<LogLevel> runLogLevelOption = CreateLogLevelOption();
-    var runCommand = new Command("run", "Start the daemon (default command)");
+    var runCommand = new Command("run", "Start the daemon");
     runCommand.Options.Add(runConfigOption);
     runCommand.Options.Add(runLogLevelOption);
     runCommand.SetAction((parseResult, cancellationToken) => RunDaemonAsync(

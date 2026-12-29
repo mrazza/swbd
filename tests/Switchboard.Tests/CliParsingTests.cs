@@ -6,25 +6,46 @@ namespace Switchboard.Tests;
 
 public sealed class CliParsingTests {
   [Fact]
-  public void RootCommandDefaultsToInfoLogLevelAndNullConfig() {
+  public async Task RootCommandWithNoArgsRequiresSubcommandAndPrintsHelp() {
     RootCommand root = Program.BuildRootCommand();
     ParseResult result = root.Parse([]);
 
-    Assert.Empty(result.Errors);
+    Assert.NotEmpty(result.Errors);
     Assert.Same(root, result.CommandResult.Command);
-    Assert.Null(result.GetValue<string?>("--config"));
-    Assert.Equal(LogLevel.Information, result.GetValue<LogLevel>("--log-level"));
+
+    using var stdout = new StringWriter();
+    using var stderr = new StringWriter();
+    InvocationConfiguration config = new() {
+      Output = stdout,
+      Error = stderr,
+    };
+
+    int exitCode = await result.InvokeAsync(config);
+    Assert.NotEqual(0, exitCode);
+    Assert.Contains("run", stdout.ToString());
+    Assert.Contains("inspect", stdout.ToString());
+    Assert.Contains("devices", stdout.ToString());
+    Assert.Contains("validate", stdout.ToString());
+    Assert.False(string.IsNullOrWhiteSpace(stderr.ToString()));
   }
 
   [Fact]
-  public void RootCommandParsesConfigAndLogLevelOptions() {
+  public void RootCommandRejectsRunOptionsWithoutSubcommand() {
     RootCommand root = Program.BuildRootCommand();
     ParseResult result = root.Parse(["--config", "/tmp/test.json", "--log-level", "debug"]);
 
+    Assert.NotEmpty(result.Errors);
+  }
+
+  [Fact]
+  public void RunCommandDefaultsToInfoLogLevelAndNullConfig() {
+    RootCommand root = Program.BuildRootCommand();
+    ParseResult result = root.Parse(["run"]);
+
     Assert.Empty(result.Errors);
-    Assert.Same(root, result.CommandResult.Command);
-    Assert.Equal("/tmp/test.json", result.GetValue<string?>("--config"));
-    Assert.Equal(LogLevel.Debug, result.GetValue<LogLevel>("--log-level"));
+    Assert.Equal("run", result.CommandResult.Command.Name);
+    Assert.Null(result.GetValue<string?>("--config"));
+    Assert.Equal(LogLevel.Information, result.GetValue<LogLevel>("--log-level"));
   }
 
   [Theory]

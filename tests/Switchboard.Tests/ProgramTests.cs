@@ -200,7 +200,7 @@ public sealed class ProgramTests {
   }
 
   [Fact]
-  public async Task RunAndRootCommandsCoverSuccessCancellationFailureAndRealPosixSighup() {
+  public async Task RunCommandCoversSuccessCancellationFailureAndRealPosixSighup() {
     using var temp = new TempDirectoryScope("program-run");
     using var env = new EnvironmentVariableScope();
     env.Set("XDG_STATE_HOME", temp.Combine("state"));
@@ -213,7 +213,7 @@ public sealed class ProgramTests {
     string validConfig = temp.Combine("config.json");
     await File.WriteAllTextAsync(validConfig, """{ "bindings": [] }""");
 
-    // 1. Root command delivers a real POSIX SIGHUP to this process, verifying that
+    // 1. `run` subcommand delivers a real POSIX SIGHUP to this process, verifying that
     //    PosixSignalRegistration cancels termination and reloads DaemonHost into session 2.
     var sighupDelivered = new TaskCompletionSource(
         TaskCreationOptions.RunContinuationsAsynchronously);
@@ -228,10 +228,10 @@ public sealed class ProgramTests {
 
     nint previousHandler = PosixSignalHandler(_sighup, _sigDfl);
     try {
-      int exitRoot = await rootReload
-          .Parse(["--config", validConfig, "--log-level", "warning"])
+      int exitRun = await rootReload
+          .Parse(["run", "--config", validConfig, "--log-level", "warning"])
           .InvokeAsync(invocationConfig);
-      Assert.Equal(0, exitRoot);
+      Assert.Equal(0, exitRun);
     } finally {
       if (previousHandler != _sigErr) {
         _ = PosixSignalHandler(_sighup, previousHandler);
