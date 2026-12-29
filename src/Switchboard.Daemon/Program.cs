@@ -34,12 +34,7 @@ internal static class Program {
   internal static RootCommand BuildRootCommand() {
     var rootCommand = new RootCommand("Switchboard (swbd) - global hotkey daemon for Linux");
 
-    foreach (Option option in rootCommand.Options) {
-      if (option is VersionOption versionOption) {
-        versionOption.Aliases.Add("-v");
-        break;
-      }
-    }
+    rootCommand.Options.OfType<VersionOption>().First().Aliases.Add("-v");
 
     Option<string?> rootConfigOption = CreateConfigOption();
     Option<LogLevel> rootLogLevelOption = CreateLogLevelOption();

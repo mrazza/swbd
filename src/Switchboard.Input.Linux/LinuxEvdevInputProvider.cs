@@ -297,9 +297,8 @@ public sealed class LinuxEvdevInputProvider : IInputProvider {
     Span<byte> buffer = stackalloc byte[4096];
     int headerSize = Marshal.SizeOf<NativeMethods.InotifyEventHeader>();
 
-    while (true) {
-      nint bytesRead = _syscalls.Read(inotifyFd, buffer);
-
+    nint bytesRead;
+    while ((bytesRead = _syscalls.Read(inotifyFd, buffer)) != 0) {
       if (bytesRead < 0) {
         int errno = _syscalls.GetLastError();
         if (errno == NativeMethods.ErrnoEintr) {
@@ -310,11 +309,7 @@ public sealed class LinuxEvdevInputProvider : IInputProvider {
           Log.InotifyReadFailed(_logger, errno);
         }
 
-        break;
-      }
-
-      if (bytesRead == 0) {
-        break;
+        return;
       }
 
       int offset = 0;
