@@ -13,9 +13,14 @@ public sealed class Ts6Config {
   private const int _defaultReconnectInitialDelayMs = 1000;
   private const int _defaultReconnectMaxDelayMs = 10000;
 
-  private static readonly string _defaultAppName = ResolveAssemblyTitle();
-  private static readonly string _defaultAppVersion = ResolveAssemblyVersion();
-  private static readonly string _defaultAppDescription = ResolveAssemblyDescription();
+  private static readonly string _defaultAppName = ResolveAssemblyTitle(
+      typeof(Ts6Config).Assembly.GetCustomAttribute<AssemblyTitleAttribute>(),
+      typeof(Ts6Config).Assembly.GetCustomAttribute<AssemblyProductAttribute>());
+  private static readonly string _defaultAppVersion = ResolveAssemblyVersion(
+      typeof(Ts6Config).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>(),
+      typeof(Ts6Config).Assembly.GetName().Version);
+  private static readonly string _defaultAppDescription = ResolveAssemblyDescription(
+      typeof(Ts6Config).Assembly.GetCustomAttribute<AssemblyDescriptionAttribute>());
 
   /// <summary>Gets the TS6 Remote Apps WebSocket host address.</summary>
   public string Host { get; init; } = _defaultHost;
@@ -82,22 +87,22 @@ public sealed class Ts6Config {
     };
   }
 
-  private static string ResolveAssemblyTitle() {
-    Assembly assembly = typeof(Ts6Config).Assembly;
-    string? title = assembly.GetCustomAttribute<AssemblyTitleAttribute>()?.Title;
+  internal static string ResolveAssemblyTitle(
+      AssemblyTitleAttribute? titleAttribute,
+      AssemblyProductAttribute? productAttribute) {
+    string? title = titleAttribute?.Title;
     if (!string.IsNullOrWhiteSpace(title)) {
       return title;
     }
 
-    string? product = assembly.GetCustomAttribute<AssemblyProductAttribute>()?.Product;
+    string? product = productAttribute?.Product;
     return !string.IsNullOrWhiteSpace(product) ? product : "Switchboard TS6 Plugin";
   }
 
-  private static string ResolveAssemblyVersion() {
-    Assembly assembly = typeof(Ts6Config).Assembly;
-    string? informational = assembly
-        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
-        .InformationalVersion;
+  internal static string ResolveAssemblyVersion(
+      AssemblyInformationalVersionAttribute? informationalAttribute,
+      Version? assemblyVersion) {
+    string? informational = informationalAttribute?.InformationalVersion;
     if (!string.IsNullOrWhiteSpace(informational)) {
       string cleaned = informational.Split('+')[0];
       if (!string.IsNullOrWhiteSpace(cleaned)) {
@@ -105,12 +110,12 @@ public sealed class Ts6Config {
       }
     }
 
-    return assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+    return assemblyVersion?.ToString(3) ?? "0.1.0";
   }
 
-  private static string ResolveAssemblyDescription() {
-    Assembly assembly = typeof(Ts6Config).Assembly;
-    string? description = assembly.GetCustomAttribute<AssemblyDescriptionAttribute>()?.Description;
+  internal static string ResolveAssemblyDescription(
+      AssemblyDescriptionAttribute? descriptionAttribute) {
+    string? description = descriptionAttribute?.Description;
     return !string.IsNullOrWhiteSpace(description)
         ? description
         : "TeamSpeak 6 Remote Apps plugin for Switchboard";

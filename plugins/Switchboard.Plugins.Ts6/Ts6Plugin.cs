@@ -10,8 +10,10 @@ namespace Switchboard.Plugins.Ts6;
 /// </summary>
 public sealed class Ts6Plugin : IHotkeyPlugin {
   private static readonly Version _version =
-      typeof(Ts6Plugin).Assembly.GetName().Version ?? new Version(0, 1, 0);
+      ResolveVersion(typeof(Ts6Plugin).Assembly.GetName().Version);
 
+  private readonly Func<Ts6Config, string, ILogger, ITs6Client> _clientFactory;
+  private readonly TimeProvider _timeProvider;
   private readonly Lock _stateLock = new();
   private readonly HashSet<string> _pressedButtons = new(StringComparer.Ordinal);
   private readonly Dictionary<long, Task> _activeTaps = [];
@@ -26,10 +28,26 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
   /// <inheritdoc />
   public Version Version => _version;
 
-  private Ts6Client? _client;
+  private ITs6Client? _client;
   private ILogger _logger = NullLogger.Instance;
   private long _nextTapId;
   private bool _disposed;
+
+  /// <summary>
+  /// Initializes a new instance of <see cref="Ts6Plugin"/>.
+  /// </summary>
+  public Ts6Plugin()
+      : this(
+          static (config, stateDirectory, logger) => new Ts6Client(config, stateDirectory, logger),
+          TimeProvider.System) {
+  }
+
+  internal Ts6Plugin(
+      Func<Ts6Config, string, ILogger, ITs6Client> clientFactory,
+      TimeProvider? timeProvider = null) {
+    _clientFactory = clientFactory;
+    _timeProvider = timeProvider ?? TimeProvider.System;
+  }
 
   /// <inheritdoc />
   public Task InitializeAsync(
@@ -38,7 +56,7 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
       CancellationToken cancellationToken) {
     var ts6Config = Ts6Config.Parse(config);
     _logger = context.Logger;
-    _client = new Ts6Client(ts6Config, context.StateDirectory, context.Logger);
+    _client = _clientFactory(ts6Config, context.StateDirectory, context.Logger);
     _client.Start();
     return Task.CompletedTask;
   }
@@ -47,12 +65,23 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
   public async Task ExecuteAsync(
       ActionInvocation invocation,
       CancellationToken cancellationToken) {
-    Ts6Client? client = _client;
-    if (_disposed || client is null) {
+    bool isDisposedOrUninitialized;
+    ITs6Client? client;
+    lock (_stateLock) {
+      client = _client;
+      isDisposedOrUninitialized = _disposed || client is null;
+    }
+
+    if (isDisposedOrUninitialized) {
       return;
     }
 
-    string? button = GetStringParameter(invocation.Parameters, "button");
+    if (invocation.Parameters is not { ValueKind: JsonValueKind.Object } parameters) {
+      Log.MissingButtonParameter(_logger, invocation.BindingId);
+      return;
+    }
+
+    string? button = GetStringParameter(parameters, "button");
     if (string.IsNullOrWhiteSpace(button)) {
       Log.MissingButtonParameter(_logger, invocation.BindingId);
       return;
@@ -63,67 +92,49 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
       return;
     }
 
-    switch (action) {
-      case Ts6Action.Button: {
-          bool isTap = GetBoolParameter(invocation.Parameters, "tap") ?? false;
-          if (isTap) {
-            if (invocation.Phase == TriggerPhase.Pressed) {
-              int durationMs = GetInt32Parameter(invocation.Parameters, "durationMs") ?? 50;
-              await ExecuteTapAsync(client, button, durationMs, cancellationToken)
-                  .ConfigureAwait(false);
-            }
-            return;
-          }
+    bool isTap = action == Ts6Action.Tap || (GetBoolParameter(parameters, "tap") ?? false);
+    if (isTap) {
+      if (invocation.Phase == TriggerPhase.Pressed) {
+        int durationMs = GetInt32Parameter(parameters, "durationMs") ?? 50;
+        await ExecuteTapAsync(client!, button, durationMs, cancellationToken)
+            .ConfigureAwait(false);
+      }
+      return;
+    }
 
-          if (invocation.Phase == TriggerPhase.Pressed) {
-            lock (_stateLock) {
-              if (_disposed) {
-                return;
-              }
-              _pressedButtons.Add(button);
-            }
-            await client.SendButtonPressAsync(button, state: true, cancellationToken)
-                .ConfigureAwait(false);
-          } else if (invocation.Phase == TriggerPhase.Released) {
-            lock (_stateLock) {
-              _pressedButtons.Remove(button);
-            }
-            await client.SendButtonPressAsync(button, state: false, cancellationToken)
-                .ConfigureAwait(false);
-          }
-          return;
-        }
-
-      case Ts6Action.Tap: {
-          if (invocation.Phase == TriggerPhase.Pressed) {
-            int durationMs = GetInt32Parameter(invocation.Parameters, "durationMs") ?? 50;
-            await ExecuteTapAsync(client, button, durationMs, cancellationToken)
-                .ConfigureAwait(false);
-          }
-          return;
-        }
+    if (invocation.Phase == TriggerPhase.Pressed) {
+      lock (_stateLock) {
+        _pressedButtons.Add(button);
+      }
+      await client!.SendButtonPressAsync(button, state: true, cancellationToken)
+          .ConfigureAwait(false);
+    } else if (invocation.Phase == TriggerPhase.Released) {
+      lock (_stateLock) {
+        _pressedButtons.Remove(button);
+      }
+      await client!.SendButtonPressAsync(button, state: false, cancellationToken)
+          .ConfigureAwait(false);
     }
   }
 
   /// <inheritdoc />
   public async ValueTask DisposeAsync() {
     Task[] pendingTaps;
+    ITs6Client? client;
     lock (_stateLock) {
       if (_disposed) {
         return;
       }
       _disposed = true;
       pendingTaps = [.. _activeTaps.Values];
+      client = _client;
+      _client = null;
     }
 
     await _disposeCts.CancelAsync().ConfigureAwait(false);
 
     if (pendingTaps.Length > 0) {
-      try {
-        await Task.WhenAll(pendingTaps).ConfigureAwait(false);
-      } catch (Exception ex) when (ex is OperationCanceledException) {
-        // Expected on disposal.
-      }
+      await Task.WhenAll(pendingTaps).ConfigureAwait(false);
     }
 
     string[] remainingButtons;
@@ -132,29 +143,26 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
       _pressedButtons.Clear();
     }
 
-    if (_client is not null) {
+    if (client is not null) {
       foreach (string button in remainingButtons) {
-        await _client.SendButtonPressAsync(button, state: false, CancellationToken.None)
+        await client.SendButtonPressAsync(button, state: false, CancellationToken.None)
             .ConfigureAwait(false);
       }
 
-      await _client.DisposeAsync().ConfigureAwait(false);
+      await client.DisposeAsync().ConfigureAwait(false);
     }
 
     _disposeCts.Dispose();
   }
 
   private async Task ExecuteTapAsync(
-      Ts6Client client,
+      ITs6Client client,
       string button,
       int durationMs,
       CancellationToken cancellationToken) {
     int clampedDurationMs = Math.Max(1, durationMs);
 
     lock (_stateLock) {
-      if (_disposed) {
-        return;
-      }
       _pressedButtons.Add(button);
     }
 
@@ -172,13 +180,16 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
   }
 
   private async Task ReleaseTapAfterDelayAsync(
-      Ts6Client client,
+      ITs6Client client,
       string button,
       int durationMs,
       long tapId) {
     try {
       try {
-        await Task.Delay(durationMs, _disposeCts.Token).ConfigureAwait(false);
+        await Task.Delay(
+            TimeSpan.FromMilliseconds(durationMs),
+            _timeProvider,
+            _disposeCts.Token).ConfigureAwait(false);
       } catch (OperationCanceledException) {
         // Release immediately on plugin disposal.
       }
@@ -201,6 +212,9 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
     }
   }
 
+  internal static Version ResolveVersion(Version? assemblyVersion) =>
+      assemblyVersion ?? new Version(0, 1, 0);
+
   private static bool TryParseAction(string value, out Ts6Action action) {
     if (!string.IsNullOrWhiteSpace(value) &&
         !char.IsDigit(value[0]) &&
@@ -214,11 +228,7 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
     return false;
   }
 
-  private static string? GetStringParameter(JsonElement? parameters, string name) {
-    if (parameters is not { ValueKind: JsonValueKind.Object } obj) {
-      return null;
-    }
-
+  private static string? GetStringParameter(JsonElement obj, string name) {
     foreach (JsonProperty prop in obj.EnumerateObject()) {
       if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
           prop.Value.ValueKind == JsonValueKind.String) {
@@ -229,11 +239,7 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
     return null;
   }
 
-  private static bool? GetBoolParameter(JsonElement? parameters, string name) {
-    if (parameters is not { ValueKind: JsonValueKind.Object } obj) {
-      return null;
-    }
-
+  private static bool? GetBoolParameter(JsonElement obj, string name) {
     foreach (JsonProperty prop in obj.EnumerateObject()) {
       if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) {
         if (prop.Value.ValueKind == JsonValueKind.True) {
@@ -248,11 +254,7 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
     return null;
   }
 
-  private static int? GetInt32Parameter(JsonElement? parameters, string name) {
-    if (parameters is not { ValueKind: JsonValueKind.Object } obj) {
-      return null;
-    }
-
+  private static int? GetInt32Parameter(JsonElement obj, string name) {
     foreach (JsonProperty prop in obj.EnumerateObject()) {
       if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
           prop.Value.ValueKind == JsonValueKind.Number &&

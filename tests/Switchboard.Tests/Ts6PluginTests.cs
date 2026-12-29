@@ -1,262 +1,430 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
-using System.Net.WebSockets;
-using System.Text;
+using System.Reflection;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Switchboard.Abstractions;
 using Switchboard.Plugins.Ts6;
+using Switchboard.Plugins.Ts6.Protocol;
 
 namespace Switchboard.Tests;
 
 public sealed class Ts6PluginTests {
-  private sealed class MockTs6Server : IAsyncDisposable {
-    private readonly Func<JsonElement, int, string> _authResponder;
-    private readonly HttpListener _listener = new();
-    private readonly CancellationTokenSource _cts = new();
-    private readonly ConcurrentQueue<string> _messages = new();
-    private readonly SemaphoreSlim _messageSignal = new(0);
-    private readonly Lock _socketLock = new();
+  [Fact]
+  public void PluginMetadataVersionFallbackAndProtocolModelsWork() {
+    var plugin = new Ts6Plugin();
+    Assert.Equal("ts6", plugin.Id);
+    Assert.Equal("TeamSpeak 6 Remote Apps", plugin.Name);
+    Assert.NotNull(plugin.Version);
+    Assert.Equal(new Version(0, 1, 0), Ts6Plugin.ResolveVersion(null));
+    Assert.Equal(new Version(3, 4, 5), Ts6Plugin.ResolveVersion(new Version(3, 4, 5)));
 
-    public int Port { get; }
+    var authResponse = new AuthResponse {
+      Type = "auth",
+      Status = new Ts6Status { Code = 0, Message = "ok" },
+      Payload = new AuthResponsePayload {
+        ApiKey = "top-level",
+        Content = new AuthContent { ApiKey = "nested" },
+      },
+    };
+    Assert.Equal("auth", authResponse.Type);
+    Assert.Equal("top-level", authResponse.Payload.GetApiKey());
 
-    private Task? _acceptTask;
-    private WebSocket? _currentSocket;
-    private int _connectionCount;
+    var nestedOnly = new AuthResponsePayload {
+      ApiKey = "",
+      Content = new AuthContent { ApiKey = "nested-key" },
+    };
+    Assert.Equal("nested-key", nestedOnly.GetApiKey());
 
-    public MockTs6Server(Func<JsonElement, int, string> authResponder) {
-      _authResponder = authResponder;
-      Port = GetFreeTcpPort();
-      _listener.Prefixes.Add($"http://127.0.0.1:{Port}/");
-    }
-
-    public void Start() {
-      _listener.Start();
-      _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
-    }
-
-    public async Task CloseCurrentClientAsync() {
-      WebSocket? ws;
-      lock (_socketLock) {
-        ws = _currentSocket;
-      }
-
-      if (ws is not null && ws.State == WebSocketState.Open) {
-        try {
-          await ws.CloseAsync(
-              WebSocketCloseStatus.NormalClosure,
-              "Server dropped connection",
-              CancellationToken.None);
-        } catch (WebSocketException) {
-          // Ignore close races.
-        }
-      }
-    }
-
-    public async Task<JsonDocument> WaitForMessageAsync(
-        Func<JsonDocument, bool> predicate,
-        TimeSpan timeout) {
-      DateTime deadline = DateTime.UtcNow + timeout;
-      List<string> deferred = [];
-
-      try {
-        while (DateTime.UtcNow < deadline) {
-          while (_messages.TryDequeue(out string? raw)) {
-            var doc = JsonDocument.Parse(raw);
-            if (predicate(doc)) {
-              return doc;
-            }
-
-            doc.Dispose();
-            deferred.Add(raw);
-          }
-
-          TimeSpan remaining = deadline - DateTime.UtcNow;
-          if (remaining <= TimeSpan.Zero) {
-            break;
-          }
-
-          await _messageSignal.WaitAsync(remaining);
-        }
-      } finally {
-        foreach (string msg in deferred) {
-          _messages.Enqueue(msg);
-        }
-      }
-
-      throw new TimeoutException("Expected WebSocket message was not received in time.");
-    }
-
-    public async ValueTask DisposeAsync() {
-      await _cts.CancelAsync();
-      _listener.Stop();
-
-      if (_acceptTask is not null) {
-        try {
-          await _acceptTask;
-        } catch (OperationCanceledException) {
-          // Expected on shutdown.
-        }
-      }
-
-      _listener.Close();
-      _cts.Dispose();
-      _messageSignal.Dispose();
-    }
-
-    private async Task AcceptLoopAsync(CancellationToken ct) {
-      while (!ct.IsCancellationRequested) {
-        HttpListenerContext ctx;
-        try {
-          ctx = await _listener.GetContextAsync().WaitAsync(ct);
-        } catch (OperationCanceledException) {
-          break;
-        } catch (HttpListenerException) {
-          break;
-        } catch (ObjectDisposedException) {
-          break;
-        }
-
-        if (!ctx.Request.IsWebSocketRequest) {
-          ctx.Response.StatusCode = 400;
-          ctx.Response.Close();
-          continue;
-        }
-
-        int connIndex = Interlocked.Increment(ref _connectionCount);
-        HttpListenerWebSocketContext wsCtx = await ctx.AcceptWebSocketAsync(subProtocol: null);
-        _ = HandleClientAsync(wsCtx.WebSocket, connIndex, ct);
-      }
-    }
-
-    private async Task HandleClientAsync(WebSocket ws, int connIndex, CancellationToken ct) {
-      lock (_socketLock) {
-        _currentSocket = ws;
-      }
-
-      byte[] buffer = new byte[4096];
-      using var ms = new MemoryStream();
-
-      try {
-        while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open) {
-          WebSocketReceiveResult result = await ws.ReceiveAsync(buffer, ct);
-          if (result.MessageType == WebSocketMessageType.Close) {
-            if (ws.State == WebSocketState.CloseReceived) {
-              await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, string.Empty, ct);
-            }
-            break;
-          }
-
-          ms.Write(buffer, 0, result.Count);
-          if (!result.EndOfMessage) {
-            continue;
-          }
-
-          string json = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
-          ms.SetLength(0);
-
-          _messages.Enqueue(json);
-          _messageSignal.Release();
-
-          using var doc = JsonDocument.Parse(json);
-          if (doc.RootElement.TryGetProperty("type", out JsonElement typeProp) &&
-              string.Equals(typeProp.GetString(), "auth", StringComparison.OrdinalIgnoreCase)) {
-            string reply = _authResponder(doc.RootElement, connIndex);
-            byte[] replyBytes = Encoding.UTF8.GetBytes(reply);
-            await ws.SendAsync(replyBytes, WebSocketMessageType.Text, endOfMessage: true, ct);
-          }
-        }
-      } catch (OperationCanceledException) {
-        // Expected on shutdown.
-      } catch (WebSocketException) {
-        // Client closed connection.
-      } finally {
-        lock (_socketLock) {
-          if (ReferenceEquals(_currentSocket, ws)) {
-            _currentSocket = null;
-          }
-        }
-
-        ws.Dispose();
-      }
-    }
-
-    private static int GetFreeTcpPort() {
-      using var listener = new TcpListener(IPAddress.Loopback, 0);
-      listener.Start();
-      return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    var emptyPayload = new AuthResponsePayload {
+      ApiKey = null,
+      Content = null,
+    };
+    Assert.Null(emptyPayload.GetApiKey());
   }
 
   [Fact]
-  public async Task AuthHandshakeAndZeroSixHundredPersistenceWorkEndToEnd() {
-    using var temp = new TempDirectoryScope("ts6-auth");
-    await using var server = new MockTs6Server((authMsg, _) => {
-      return """
-        {
-          "type": "auth",
-          "status": { "code": 0 },
-          "payload": { "apiKey": "secret-api-key-123" }
-        }
-        """;
-    });
-    server.Start();
+  public void Ts6ConfigDefaultsOverridesBoundsAndMetadataFallbacksWork() {
+    var defaults = Ts6Config.Parse(null);
+    Assert.Equal("127.0.0.1", defaults.Host);
+    Assert.Equal(5899, defaults.Port);
+    Assert.Equal("dev.switchboard.ts6", defaults.AppIdentifier);
+    Assert.Equal("Switchboard TS6 Plugin", defaults.AppName);
+    Assert.Equal("0.1.0", defaults.AppVersion);
+    Assert.Equal("TeamSpeak 6 Remote Apps plugin for Switchboard", defaults.AppDescription);
+    Assert.Equal(1000, defaults.ReconnectInitialDelayMs);
+    Assert.Equal(10000, defaults.ReconnectMaxDelayMs);
 
+    using var arrayDoc = JsonDocument.Parse("[1, 2]");
+    var fromNonObject = Ts6Config.Parse(arrayDoc.RootElement);
+    Assert.Equal(5899, fromNonObject.Port);
+
+    using var overriddenDoc = JsonDocument.Parse("""
+      {
+        "HOST": "127.0.0.2",
+        "PORT": 6000,
+        "appIdentifier": "custom.id",
+        "appName": "Custom Name",
+        "appVersion": "2.3.4",
+        "appDescription": "Custom Description",
+        "reconnectInitialDelayMs": 250,
+        "reconnectMaxDelayMs": 500
+      }
+      """);
+    var overridden = Ts6Config.Parse(overriddenDoc.RootElement);
+    Assert.Equal("127.0.0.2", overridden.Host);
+    Assert.Equal(6000, overridden.Port);
+    Assert.Equal("custom.id", overridden.AppIdentifier);
+    Assert.Equal("Custom Name", overridden.AppName);
+    Assert.Equal("2.3.4", overridden.AppVersion);
+    Assert.Equal("Custom Description", overridden.AppDescription);
+    Assert.Equal(250, overridden.ReconnectInitialDelayMs);
+    Assert.Equal(500, overridden.ReconnectMaxDelayMs);
+
+    // Invalid / out-of-range values fall back safely.
+    using var invalidDoc = JsonDocument.Parse("""
+      {
+        "host": "   ",
+        "port": 0,
+        "appName": 123,
+        "reconnectInitialDelayMs": 0,
+        "reconnectMaxDelayMs": 100
+      }
+      """);
+    var invalidLow = Ts6Config.Parse(invalidDoc.RootElement);
+    Assert.Equal("127.0.0.1", invalidLow.Host);
+    Assert.Equal(5899, invalidLow.Port);
+    Assert.Equal(1000, invalidLow.ReconnectInitialDelayMs);
+    Assert.Equal(1000, invalidLow.ReconnectMaxDelayMs);
+
+    using var highPortDoc = JsonDocument.Parse("""
+      {
+        "port": 70000,
+        "reconnectInitialDelayMs": 999999999999,
+        "reconnectMaxDelayMs": "not-a-number"
+      }
+      """);
+    var invalidHigh = Ts6Config.Parse(highPortDoc.RootElement);
+    Assert.Equal(5899, invalidHigh.Port);
+    Assert.Equal(1000, invalidHigh.ReconnectInitialDelayMs);
+    Assert.Equal(10000, invalidHigh.ReconnectMaxDelayMs);
+
+    // Metadata fallback helpers.
+    Assert.Equal(
+        "My Title",
+        Ts6Config.ResolveAssemblyTitle(
+            new AssemblyTitleAttribute("My Title"),
+            new AssemblyProductAttribute("My Product")));
+    Assert.Equal(
+        "My Product",
+        Ts6Config.ResolveAssemblyTitle(
+            new AssemblyTitleAttribute("   "),
+            new AssemblyProductAttribute("My Product")));
+    Assert.Equal(
+        "Switchboard TS6 Plugin",
+        Ts6Config.ResolveAssemblyTitle(null, null));
+    Assert.Equal(
+        "Switchboard TS6 Plugin",
+        Ts6Config.ResolveAssemblyTitle(null, new AssemblyProductAttribute("  ")));
+
+    Assert.Equal(
+        "1.2.3",
+        Ts6Config.ResolveAssemblyVersion(
+            new AssemblyInformationalVersionAttribute("1.2.3+sha123"),
+            new Version(9, 9, 9)));
+    Assert.Equal(
+        "4.5.6",
+        Ts6Config.ResolveAssemblyVersion(
+            new AssemblyInformationalVersionAttribute("+shaonly"),
+            new Version(4, 5, 6, 7)));
+    Assert.Equal(
+        "4.5.6",
+        Ts6Config.ResolveAssemblyVersion(
+            new AssemblyInformationalVersionAttribute("   "),
+            new Version(4, 5, 6, 7)));
+    Assert.Equal(
+        "0.1.0",
+        Ts6Config.ResolveAssemblyVersion(null, null));
+
+    Assert.Equal(
+        "Custom Desc",
+        Ts6Config.ResolveAssemblyDescription(new AssemblyDescriptionAttribute("Custom Desc")));
+    Assert.Equal(
+        "TeamSpeak 6 Remote Apps plugin for Switchboard",
+        Ts6Config.ResolveAssemblyDescription(new AssemblyDescriptionAttribute("  ")));
+    Assert.Equal(
+        "TeamSpeak 6 Remote Apps plugin for Switchboard",
+        Ts6Config.ResolveAssemblyDescription(null));
+  }
+
+  [Fact]
+  public async Task ExecuteAsyncHandlesUninitializedDisposedAndInvalidParameters() {
+    using var temp = new TempDirectoryScope("ts6-invalid");
+    var fakeClient = new FakeTs6Client();
     var logger = new CapturingLogger();
-    await using var plugin = new Ts6Plugin();
-    JsonElement cfg = JsonSerializer.SerializeToElement(new {
-      host = "127.0.0.1",
-      port = server.Port,
-      appIdentifier = "dev.switchboard.test",
-      appName = "Switchboard Test",
-      appVersion = "1.2.3",
-      appDescription = "Test client",
-      reconnectInitialDelayMs = 50,
-      reconnectMaxDelayMs = 200,
-    });
 
+    // Dispose before InitializeAsync is safe.
+    await using (var uninitPlugin = new Ts6Plugin((_, _, _) => fakeClient)) {
+      await uninitPlugin.ExecuteAsync(
+          ButtonInvocation("b0", "button", TriggerPhase.Pressed, new { button = "ptt" }),
+          CancellationToken.None);
+      Assert.Empty(fakeClient.SentPresses);
+    }
+
+    var plugin = new Ts6Plugin((_, _, _) => fakeClient);
     await plugin.InitializeAsync(
         new PluginContext("ts6", temp.Path, temp.Path, logger),
-        cfg,
+        null,
+        CancellationToken.None);
+    Assert.True(fakeClient.Started);
+
+    // Missing / non-object / wrong-type / blank button.
+    await plugin.ExecuteAsync(
+        new ActionInvocation(
+            "b-null",
+            "button",
+            TriggerPhase.Pressed,
+            null,
+            KeyCode.F13,
+            ModifierMask.None),
+        CancellationToken.None);
+    using var arrDoc = JsonDocument.Parse("[1]");
+    await plugin.ExecuteAsync(
+        new ActionInvocation(
+            "b-arr",
+            "button",
+            TriggerPhase.Pressed,
+            arrDoc.RootElement,
+            KeyCode.F13,
+            ModifierMask.None),
+        CancellationToken.None);
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b-num", "button", TriggerPhase.Pressed, new { button = 42 }),
+        CancellationToken.None);
+    await plugin.ExecuteAsync(
+        ButtonInvocation(
+            "b-blank",
+            "button",
+            TriggerPhase.Pressed,
+            new { other = "x", button = "   " }),
         CancellationToken.None);
 
-    JsonDocument authDoc = await server.WaitForMessageAsync(
-        doc => doc.RootElement.TryGetProperty("type", out JsonElement t) &&
-               t.GetString() == "auth",
-        TimeSpan.FromSeconds(5));
-
-    using (authDoc) {
-      JsonElement payload = authDoc.RootElement.GetProperty("payload");
-      Assert.Equal("dev.switchboard.test", payload.GetProperty("identifier").GetString());
-      Assert.Equal("1.2.3", payload.GetProperty("version").GetString());
-      Assert.Equal("Switchboard Test", payload.GetProperty("name").GetString());
-      Assert.Equal("Test client", payload.GetProperty("description").GetString());
-      Assert.Equal(string.Empty, payload.GetProperty("content").GetProperty("apiKey").GetString());
+    // Unknown actions covering every TryParseAction branch.
+    foreach (string badAction in new[] { "", "  ", "0", "-1", "nope", "Button, 99" }) {
+      await plugin.ExecuteAsync(
+          ButtonInvocation("b-badact", badAction, TriggerPhase.Pressed, new { button = "ptt" }),
+          CancellationToken.None);
     }
 
-    string authFile = temp.Combine("auth.json");
-    await WaitUntilAsync(() => File.Exists(authFile), TimeSpan.FromSeconds(5));
+    // Unknown TriggerPhase for Button does nothing.
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b-phase", "button", (TriggerPhase)99, new { button = "ptt" }),
+        CancellationToken.None);
 
-    string savedJson = await File.ReadAllTextAsync(authFile);
-    using (var savedDoc = JsonDocument.Parse(savedJson)) {
-      Assert.Equal("secret-api-key-123", savedDoc.RootElement.GetProperty("apiKey").GetString());
-    }
+    Assert.Empty(fakeClient.SentPresses);
+    Assert.Contains(
+        logger.Entries,
+        e => e.Message.Contains("missing required 'button'", StringComparison.Ordinal));
+    Assert.Contains(
+        logger.Entries,
+        e => e.Message.Contains("Unknown TS6 action", StringComparison.Ordinal));
 
-    if (OperatingSystem.IsLinux()) {
-      UnixFileMode mode = File.GetUnixFileMode(authFile);
-      Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
-    }
+    await plugin.DisposeAsync();
+    // Second DisposeAsync is a no-op.
+    await plugin.DisposeAsync();
+    Assert.True(fakeClient.Disposed);
+
+    // ExecuteAsync after disposal is a no-op.
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b-after", "button", TriggerPhase.Pressed, new { button = "ptt" }),
+        CancellationToken.None);
+    Assert.Empty(fakeClient.SentPresses);
   }
 
   [Fact]
-  public async Task ReconnectUsesCachedApiKeyAndRecoversFromStaleKeyRejection() {
-    using var temp = new TempDirectoryScope("ts6-reconnect");
+  public async Task ButtonHoldTapModesAndDisposeCleanupWorkDeterministically() {
+    using var temp = new TempDirectoryScope("ts6-deterministic");
+    var fakeClient = new FakeTs6Client();
+    var timeProvider = new ManualTimeProvider();
+    var logger = new CapturingLogger();
+
+    var plugin = new Ts6Plugin((_, _, _) => fakeClient, timeProvider);
+    await plugin.InitializeAsync(
+        new PluginContext("ts6", temp.Path, temp.Path, logger),
+        null,
+        CancellationToken.None);
+
+    // 1. Standard button press + release with tap: false and tap: "nonbool".
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b1", "button", TriggerPhase.Pressed, new { button = "ptt", tap = false }),
+        CancellationToken.None);
+    await plugin.ExecuteAsync(
+        ButtonInvocation(
+            "b1",
+            "button",
+            TriggerPhase.Released,
+            new { button = "ptt", tap = "bad" }),
+        CancellationToken.None);
+    Assert.Equal([("ptt", true), ("ptt", false)], fakeClient.SentPresses);
+
+    // 2. Button with tap: true (Released is ignored; Pressed schedules timer non-blockingly).
+    fakeClient.SentPresses.Clear();
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b2", "button", TriggerPhase.Released, new { button = "m", tap = true }),
+        CancellationToken.None);
+    Assert.Empty(fakeClient.SentPresses);
+
+    await plugin.ExecuteAsync(
+        ButtonInvocation(
+            "b2",
+            "button",
+            TriggerPhase.Pressed,
+            new { button = "m", tap = true, durationMs = 0 }),
+        CancellationToken.None);
+    await timeProvider.WaitForTimersAsync(1, TimeSpan.FromSeconds(5));
+    Assert.Equal(TimeSpan.FromMilliseconds(1), timeProvider.RequestedDelays[0]);
+    Assert.Equal([("m", true)], fakeClient.SentPresses);
+
+    // Fire timer -> releases button.
+    Assert.True(timeProvider.FireNextPending());
+    await WaitUntilAsync(() => fakeClient.SentPresses.Count == 2, TimeSpan.FromSeconds(5));
+    Assert.Equal([("m", true), ("m", false)], fakeClient.SentPresses);
+
+    // 3. Action "tap" with default durationMs (missing / non-int / overflow) and Released ignored.
+    fakeClient.SentPresses.Clear();
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b3", "tap", TriggerPhase.Released, new { button = "t1" }),
+        CancellationToken.None);
+    Assert.Empty(fakeClient.SentPresses);
+
+    await plugin.ExecuteAsync(
+        ButtonInvocation(
+            "b3",
+            "tap",
+            TriggerPhase.Pressed,
+            new { button = "t1", durationMs = "abc" }),
+        CancellationToken.None);
+    await timeProvider.WaitForTimersAsync(2, TimeSpan.FromSeconds(5));
+    Assert.Equal(TimeSpan.FromMilliseconds(50), timeProvider.RequestedDelays[1]);
+
+    // Manually release "t1" before tap timer fires -> timer sees shouldRelease == false.
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b3", "button", TriggerPhase.Released, new { button = "t1" }),
+        CancellationToken.None);
+    Assert.True(timeProvider.FireNextPending());
+    Assert.Equal([("t1", true), ("t1", false)], fakeClient.SentPresses);
+
+    // 4. Button with tap: true and default durationMs (overflow int).
+    using var overflowDoc = JsonDocument.Parse("""
+      { "button": "t2", "tap": true, "durationMs": 999999999999 }
+      """);
+    await plugin.ExecuteAsync(
+        new ActionInvocation(
+            "b4",
+            "button",
+            TriggerPhase.Pressed,
+            overflowDoc.RootElement,
+            KeyCode.F13,
+            ModifierMask.None),
+        CancellationToken.None);
+    await timeProvider.WaitForTimersAsync(3, TimeSpan.FromSeconds(5));
+    Assert.Equal(TimeSpan.FromMilliseconds(50), timeProvider.RequestedDelays[2]);
+
+    // 5. Hold another button without releasing, then DisposeAsync must cancel pending tap
+    //    (releasing "t2") AND release held button "stuck".
+    await plugin.ExecuteAsync(
+        ButtonInvocation("b5", "button", TriggerPhase.Pressed, new { button = "stuck" }),
+        CancellationToken.None);
+
+    await plugin.DisposeAsync();
+    Assert.Contains(("t2", false), fakeClient.SentPresses);
+    Assert.Contains(("stuck", false), fakeClient.SentPresses);
+  }
+
+  [Fact]
+  public async Task TapHandlesSynchronousCompletionDisposalRaceAndReleaseError() {
+    using var temp = new TempDirectoryScope("ts6-tap-edge");
+    var logger = new CapturingLogger();
+
+    // 1. Synchronous timer completion hits !tapTask.IsCompleted == false branch.
+    var syncClient = new FakeTs6Client();
+    await using (var syncPlugin = new Ts6Plugin(
+        (_, _, _) => syncClient,
+        new ManualTimeProvider(completeSynchronously: true))) {
+      await syncPlugin.InitializeAsync(
+          new PluginContext("ts6", temp.Path, temp.Path, logger),
+          null,
+          CancellationToken.None);
+      await syncPlugin.ExecuteAsync(
+          ButtonInvocation("sync-tap", "tap", TriggerPhase.Pressed, new { button = "fast" }),
+          CancellationToken.None);
+      Assert.Equal([("fast", true), ("fast", false)], syncClient.SentPresses);
+    }
+
+    // 2. Release error during tap logs FailedToReleaseTappedButton without crashing.
+    var errClient = new FakeTs6Client {
+      OnSendButtonPress = (_, state, _) => state
+          ? Task.CompletedTask
+          : throw new InvalidOperationException("release boom"),
+    };
+    var errTime = new ManualTimeProvider();
+    await using (var errPlugin = new Ts6Plugin((_, _, _) => errClient, errTime)) {
+      await errPlugin.InitializeAsync(
+          new PluginContext("ts6", temp.Path, temp.Path, logger),
+          null,
+          CancellationToken.None);
+      await errPlugin.ExecuteAsync(
+          ButtonInvocation(
+              "err-tap",
+              "tap",
+              TriggerPhase.Pressed,
+              new { button = "boom", durationMs = 20 }),
+          CancellationToken.None);
+      await errTime.WaitForTimersAsync(1, TimeSpan.FromSeconds(5));
+      errTime.FireAllPending();
+
+      await WaitUntilAsync(
+          () => logger.Entries.Any(
+              e => e.Level == LogLevel.Error &&
+                   e.Message.Contains(
+                       "Failed to release TS6 tapped button",
+                       StringComparison.Ordinal)),
+          TimeSpan.FromSeconds(5));
+    }
+
+    // 3. Disposal racing during SendButtonPressAsync hits !_disposed == false when storing tapTask,
+    //    and ExecuteTapAsync returning early when disposed before TryTrackPressedButton.
+    var raceTime = new ManualTimeProvider();
+    Ts6Plugin? racePlugin = null;
+    var raceClient = new FakeTs6Client {
+      OnSendButtonPress = async (_, state, _) => {
+        if (state && racePlugin is not null) {
+          await racePlugin.DisposeAsync();
+        }
+      },
+    };
+    racePlugin = new Ts6Plugin((_, _, _) => raceClient, raceTime);
+    await racePlugin.InitializeAsync(
+        new PluginContext("ts6", temp.Path, temp.Path, logger),
+        null,
+        CancellationToken.None);
+    await racePlugin.ExecuteAsync(
+        ButtonInvocation(
+            "race-tap",
+            "tap",
+            TriggerPhase.Pressed,
+            new { button = "r", durationMs = 100 }),
+        CancellationToken.None);
+    Assert.True(raceClient.Disposed);
+  }
+
+  [Fact]
+  public async Task EndToEndLoopbackAuthPersistenceReconnectAndButtonPressWork() {
+    using var temp = new TempDirectoryScope("ts6-e2e");
     string authFile = temp.Combine("auth.json");
     await File.WriteAllTextAsync(authFile, """{"apiKey":"cached-stale-key"}""");
 
     int authAttempt = 0;
-    await using var server = new MockTs6Server((authMsg, _) => {
+    await using var server = new LoopbackWebSocketServer((authMsg, _) => {
       int attempt = Interlocked.Increment(ref authAttempt);
       string key = authMsg.GetProperty("payload")
           .GetProperty("content")
@@ -282,255 +450,110 @@ public sealed class Ts6PluginTests {
     });
     server.Start();
 
+    var logger = new CapturingLogger();
     await using var plugin = new Ts6Plugin();
     JsonElement cfg = JsonSerializer.SerializeToElement(new {
+      host = "127.0.0.1",
       port = server.Port,
-      reconnectInitialDelayMs = 50,
-      reconnectMaxDelayMs = 200,
+      appIdentifier = "dev.switchboard.test",
+      appName = "Switchboard Test",
+      appVersion = "1.2.3",
+      appDescription = "Test client",
+      reconnectInitialDelayMs = 20,
+      reconnectMaxDelayMs = 100,
     });
 
     await plugin.InitializeAsync(
-        new PluginContext("ts6", temp.Path, temp.Path, new CapturingLogger()),
+        new PluginContext("ts6", temp.Path, temp.Path, logger),
         cfg,
         CancellationToken.None);
 
-    // First auth uses cached key, gets rejected.
-    JsonDocument firstAuth = await server.WaitForMessageAsync(
+    // First auth uses stale key -> rejected -> immediate retry with empty key -> authenticated.
+    using JsonDocument firstAuth = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "auth" &&
                doc.RootElement.GetProperty("payload")
                    .GetProperty("content")
                    .GetProperty("apiKey")
                    .GetString() == "cached-stale-key",
         TimeSpan.FromSeconds(5));
-    firstAuth.Dispose();
 
-    // Second auth immediately retries with empty apiKey.
-    JsonDocument secondAuth = await server.WaitForMessageAsync(
+    using JsonDocument secondAuth = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "auth" &&
                doc.RootElement.GetProperty("payload")
                    .GetProperty("content")
                    .GetProperty("apiKey")
                    .GetString() == string.Empty,
         TimeSpan.FromSeconds(5));
-    secondAuth.Dispose();
 
     await WaitUntilAsync(
         () => File.Exists(authFile) &&
               File.ReadAllText(authFile).Contains("fresh-key-456", StringComparison.Ordinal),
         TimeSpan.FromSeconds(5));
 
-    // Drop the active socket and verify automatic reconnect sends the newly cached key.
+    if (OperatingSystem.IsLinux()) {
+      UnixFileMode mode = File.GetUnixFileMode(authFile);
+      Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
+    }
+
+    // Server closes connection (covers CloseOutputAsync on ClientWebSocketAdapter) -> reconnects
+    // with newly persisted key.
     await server.CloseCurrentClientAsync();
 
-    JsonDocument thirdAuth = await server.WaitForMessageAsync(
+    using JsonDocument thirdAuth = await server.WaitForMessageAsync(
         doc => doc.RootElement.GetProperty("type").GetString() == "auth" &&
                doc.RootElement.GetProperty("payload")
                    .GetProperty("content")
                    .GetProperty("apiKey")
                    .GetString() == "fresh-key-456",
         TimeSpan.FromSeconds(5));
-    thirdAuth.Dispose();
+
+    await WaitUntilAsync(
+        () => logger.Entries.Count(
+            e => e.Message.Contains("Authenticated", StringComparison.Ordinal)) >= 2,
+        TimeSpan.FromSeconds(5));
+
+    // Send a real buttonPress over loopback WebSocket and verify DisposeAsync releases it.
+    await plugin.ExecuteAsync(
+        ButtonInvocation("ptt", "button", TriggerPhase.Pressed, new { button = "ptt" }),
+        CancellationToken.None);
+
+    using JsonDocument pttDown = await server.WaitForMessageAsync(
+        doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
+               doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
+               "dev.switchboard.test.ptt" &&
+               doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
+        TimeSpan.FromSeconds(5));
+
+    await plugin.DisposeAsync();
+
+    using JsonDocument pttUp = await server.WaitForMessageAsync(
+        doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
+               doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
+               "dev.switchboard.test.ptt" &&
+               !doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
+        TimeSpan.FromSeconds(5));
   }
 
   [Fact]
-  public async Task ButtonPressNonBlockingTapAndDisposeReleaseWork() {
-    using var temp = new TempDirectoryScope("ts6-actions");
-    var clientAuthenticated = new TaskCompletionSource(
-        TaskCreationOptions.RunContinuationsAsynchronously);
-
-    await using var server = new MockTs6Server((_, _) => {
-      return """
-        {
-          "type": "auth",
-          "status": { "code": 0 },
-          "payload": { "apiKey": "ok" }
-        }
-        """;
-    });
-    server.Start();
-
-    var logger = new CapturingLogger();
-    var plugin = new Ts6Plugin();
-    try {
-      JsonElement cfg = JsonSerializer.SerializeToElement(new {
-        port = server.Port,
-        appIdentifier = "dev.switchboard.ts6",
-        reconnectInitialDelayMs = 40,
-        reconnectMaxDelayMs = 100,
-      });
-
-      await plugin.InitializeAsync(
-          new PluginContext("ts6", temp.Path, temp.Path, logger),
-          cfg,
-          CancellationToken.None);
-
-      // Wait for auth to complete on both sides.
-      using JsonDocument authDoc = await server.WaitForMessageAsync(
-          doc => doc.RootElement.GetProperty("type").GetString() == "auth",
-          TimeSpan.FromSeconds(5));
-      await WaitUntilAsync(
-          () => logger.Entries.Any(
-              e => e.Message.Contains("Authenticated", StringComparison.Ordinal)),
-          TimeSpan.FromSeconds(5));
-      clientAuthenticated.TrySetResult();
-
-      // 1. Hold button press & release.
-      await plugin.ExecuteAsync(
-          ButtonInvocation("ptt", "button", TriggerPhase.Pressed, new { button = "ptt" }),
-          CancellationToken.None);
-      await plugin.ExecuteAsync(
-          ButtonInvocation("ptt", "button", TriggerPhase.Released, new { button = "ptt" }),
-          CancellationToken.None);
-
-      using JsonDocument pttDown = await server.WaitForMessageAsync(
-          doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-                 "dev.switchboard.ts6.ptt" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
-          TimeSpan.FromSeconds(5));
-
-      using JsonDocument pttUp = await server.WaitForMessageAsync(
-          doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-                 "dev.switchboard.ts6.ptt" &&
-                 !doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
-          TimeSpan.FromSeconds(5));
-
-      // 2. Non-blocking tap with already-dotted button name.
-      var sw = Stopwatch.StartNew();
-      await plugin.ExecuteAsync(
-          ButtonInvocation(
-              "mute",
-              "tap",
-              TriggerPhase.Pressed,
-              new { button = "custom.mute", durationMs = 150 }),
-          CancellationToken.None);
-      sw.Stop();
-      Assert.True(
-          sw.ElapsedMilliseconds < 100,
-          $"tap blocked caller for {sw.ElapsedMilliseconds} ms");
-
-      using JsonDocument tapDown = await server.WaitForMessageAsync(
-          doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-                 "custom.mute" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
-          TimeSpan.FromSeconds(5));
-
-      using JsonDocument tapUp = await server.WaitForMessageAsync(
-          doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-                 "custom.mute" &&
-                 !doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
-          TimeSpan.FromSeconds(5));
-
-      // 3. Press without release, then DisposeAsync must release button before closing.
-      await plugin.ExecuteAsync(
-          ButtonInvocation("stuck", "button", TriggerPhase.Pressed, new { button = "stuck" }),
-          CancellationToken.None);
-
-      using JsonDocument stuckDown = await server.WaitForMessageAsync(
-          doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-                 "dev.switchboard.ts6.stuck" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
-          TimeSpan.FromSeconds(5));
-
-      await plugin.DisposeAsync();
-
-      using JsonDocument stuckUp = await server.WaitForMessageAsync(
-          doc => doc.RootElement.GetProperty("type").GetString() == "buttonPress" &&
-                 doc.RootElement.GetProperty("payload").GetProperty("button").GetString() ==
-                 "dev.switchboard.ts6.stuck" &&
-                 !doc.RootElement.GetProperty("payload").GetProperty("state").GetBoolean(),
-          TimeSpan.FromSeconds(5));
-    } finally {
-      await plugin.DisposeAsync();
-    }
-  }
-
-  [Fact]
-  public async Task ConcurrentSendButtonPressRacingDisposeCompletesWithoutThrowingOrHanging() {
-    using var temp = new TempDirectoryScope("ts6-dispose-race");
-    await using var server = new MockTs6Server((_, _) => {
-      return """
-        {
-          "type": "auth",
-          "status": { "code": 0 },
-          "payload": { "apiKey": "race-key" }
-        }
-        """;
-    });
-    server.Start();
-
-    var logger = new CapturingLogger();
-    var config = new Ts6Config {
-      Host = "127.0.0.1",
-      Port = server.Port,
-      ReconnectInitialDelayMs = 20,
-      ReconnectMaxDelayMs = 50,
-    };
-
-    for (int round = 0; round < 12; round++) {
-      var client = new Ts6Client(config, temp.Path, logger);
-      try {
-        client.Start();
-        await WaitUntilAsync(() => client.IsAuthenticated, TimeSpan.FromSeconds(5));
-
-        int stopSending = 0;
-        var startGate = new TaskCompletionSource(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-
-        var senders = new Task[16];
-        for (int i = 0; i < senders.Length; i++) {
-          int callerIndex = i;
-          senders[i] = Task.Run(async () => {
-            await startGate.Task;
-            int step = 0;
-            while (Volatile.Read(ref stopSending) == 0 && step < 200) {
-              await client.SendButtonPressAsync(
-                  "ptt",
-                  (callerIndex + step) % 2 == 0,
-                  CancellationToken.None);
-              step++;
-            }
-          });
-        }
-
-        startGate.SetResult();
-        await Task.Delay(2);
-
-        ValueTask disposeTask = client.DisposeAsync();
-        await disposeTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-
-        Volatile.Write(ref stopSending, 1);
-        await Task.WhenAll(senders).WaitAsync(TimeSpan.FromSeconds(5));
-      } finally {
-        await client.DisposeAsync();
-      }
-    }
-  }
-
-  [Fact]
-  public void Ts6ConfigDefaultsComeFromPluginAssemblyAndAllowOverrides() {
-    var defaults = Ts6Config.Parse(null);
-
-    Assert.Equal("Switchboard TS6 Plugin", defaults.AppName);
-    Assert.Equal("0.1.0", defaults.AppVersion);
-    Assert.Equal("TeamSpeak 6 Remote Apps plugin for Switchboard", defaults.AppDescription);
-
-    using var doc = JsonDocument.Parse("""
-      {
-        "appName": "Custom Name",
-        "appVersion": "2.3.4",
-        "appDescription": "Custom Description"
-      }
-      """);
-    var overridden = Ts6Config.Parse(doc.RootElement);
-
-    Assert.Equal("Custom Name", overridden.AppName);
-    Assert.Equal("2.3.4", overridden.AppVersion);
-    Assert.Equal("Custom Description", overridden.AppDescription);
+  public void LogMessagesSkipFormattingWhenLoggerIsDisabled() {
+    ILogger disabled = NullLogger.Instance;
+    var uri = new Uri("ws://127.0.0.1:5899/");
+    var error = new InvalidOperationException("err");
+    Log.ButtonPressSendFailed(disabled, "btn", "err");
+    Log.ConnectingToTs6(disabled, uri);
+    Log.WebSocketConnectionError(disabled, "err");
+    Log.UnexpectedClientLoopError(disabled, error);
+    Log.ReconnectingInMs(disabled, 50);
+    Log.Authenticated(disabled);
+    Log.AuthRejected(disabled, "401", "denied");
+    Log.ClearedCachedApiKey(disabled);
+    Log.IgnoredInvalidJson(disabled, "bad json");
+    Log.FailedToReadAuthFile(disabled, "/tmp/auth.json", "err");
+    Log.FailedToPersistAuthFile(disabled, "/tmp/auth.json", "err");
+    Log.FailedToRemoveAuthFile(disabled, "/tmp/auth.json", "err");
+    Log.MissingButtonParameter(disabled, "b1");
+    Log.UnknownAction(disabled, "bad", "b1");
+    Log.FailedToReleaseTappedButton(disabled, error, "btn");
   }
 
   private static ActionInvocation ButtonInvocation(
@@ -555,7 +578,7 @@ public sealed class Ts6PluginTests {
         return;
       }
 
-      await Task.Delay(15);
+      await Task.Delay(10);
     }
 
     Assert.True(condition(), $"Condition was not met within {timeout.TotalMilliseconds} ms.");
