@@ -44,4 +44,9 @@ public sealed class PluginLoadContext : AssemblyLoadContext {
     string? libraryPath = _resolver.ResolveUnmanagedDllToPath(unmanagedDllName);
     return libraryPath is not null ? LoadUnmanagedDllFromPath(libraryPath) : nint.Zero;
   }
+
+  internal Assembly? ResolveAssembly(AssemblyName assemblyName) => Load(assemblyName);
+
+  internal nint ResolveUnmanagedDll(string unmanagedDllName) =>
+      LoadUnmanagedDll(unmanagedDllName);
 }

@@ -304,12 +304,7 @@ public sealed class HotkeyEngine {
            ev.DeviceName.Contains(filter, StringComparison.OrdinalIgnoreCase);
   }
 
-  private static bool IsModifierKey(KeyCode key) {
-    return key is KeyCode.LeftCtrl or KeyCode.RightCtrl
-        or KeyCode.LeftShift or KeyCode.RightShift
-        or KeyCode.LeftAlt or KeyCode.RightAlt
-        or KeyCode.LeftMeta or KeyCode.RightMeta;
-  }
+  private static bool IsModifierKey(KeyCode key) => KeyToModifierMask(key) != ModifierMask.None;
 
   private static ModifierMask KeyToModifierMask(KeyCode key) {
     return key switch {

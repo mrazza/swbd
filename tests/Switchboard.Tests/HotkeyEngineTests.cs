@@ -246,6 +246,53 @@ public sealed class HotkeyEngineTests {
     Assert.Contains(new SwallowRule(KeyCode.MouseSide, "Logitech"), rules);
   }
 
+  [Fact]
+  public void ConstructorRejectsInvalidTriggerAndNullBindings() {
+    Assert.Throws<ArgumentNullException>(() => new HotkeyEngine(null!));
+    Assert.Throws<FormatException>(
+        () => new HotkeyEngine([Binding("bad", "F13", trigger: TriggerMode.Invalid)]));
+  }
+
+  [Fact]
+  public void AllModifierKeysLeftAndRightMapToCombinedMaskAndReleaseCleanly() {
+    var engine = new HotkeyEngine([
+      Binding("all-mods", "Ctrl+Shift+Alt+Meta+F13", trigger: TriggerMode.Press),
+    ]);
+    List<DispatchedAction> actions = [];
+
+    KeyCode[] modifiers = [
+      KeyCode.RightCtrl,
+      KeyCode.RightShift,
+      KeyCode.LeftAlt,
+      KeyCode.RightAlt,
+      KeyCode.LeftMeta,
+      KeyCode.RightMeta,
+    ];
+
+    foreach (KeyCode mod in modifiers) {
+      engine.ProcessEvent(Event(mod, KeyEventType.Press), actions.Add);
+    }
+
+    engine.ProcessEvent(Event(KeyCode.F13, KeyEventType.Press), actions.Add);
+    DispatchedAction dispatched = Assert.Single(actions);
+    Assert.Equal(
+        ModifierMask.Ctrl | ModifierMask.Shift | ModifierMask.Alt | ModifierMask.Meta,
+        dispatched.Invocation.ActiveModifiers);
+
+    foreach (KeyCode mod in modifiers) {
+      engine.ProcessEvent(Event(mod, KeyEventType.Release), actions.Add);
+    }
+
+    // Releasing an untracked modifier and passing an unknown KeyEventType are harmless no-ops.
+    Assert.False(engine.ProcessEvent(Event(KeyCode.LeftAlt, KeyEventType.Release), actions.Add));
+    Assert.False(engine.ProcessEvent(Event(KeyCode.F13, (KeyEventType)99), actions.Add));
+
+    // ReleaseAllActive with no active bindings is also a clean no-op.
+    actions.Clear();
+    engine.ReleaseAllActive(actions.Add);
+    Assert.Empty(actions);
+  }
+
   private static BindingConfig Binding(
       string id,
       string hotkey,
