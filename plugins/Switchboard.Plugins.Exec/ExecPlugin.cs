@@ -35,6 +35,9 @@ public sealed class ExecPlugin : IHotkeyPlugin {
       : this(SystemProcessRunner.Instance) {
   }
 
+  /// <summary>
+  /// Initializes a new instance of <see cref="ExecPlugin"/> with a custom process runner.
+  /// </summary>
   internal ExecPlugin(IProcessRunner processRunner) {
     _processRunner = processRunner;
   }
