@@ -54,6 +54,9 @@ public sealed class Ts6Client : ITs6Client {
           TimeProvider.System) {
   }
 
+  /// <summary>
+  /// Initializes a new <see cref="Ts6Client"/> with custom WebSocket and time dependencies.
+  /// </summary>
   internal Ts6Client(
       Ts6Config config,
       string stateDirectory,
@@ -192,6 +195,9 @@ public sealed class Ts6Client : ITs6Client {
     _sendLock.Dispose();
   }
 
+  /// <summary>
+  /// Loads the cached TS6 API key from disk, or returns an empty string if unavailable.
+  /// </summary>
   internal string LoadApiKey() {
     try {
       if (!File.Exists(_authFilePath)) {
@@ -208,6 +214,9 @@ public sealed class Ts6Client : ITs6Client {
     }
   }
 
+  /// <summary>
+  /// Persists the TS6 API key to the local auth file with owner-only permissions on Unix.
+  /// </summary>
   internal void SaveApiKey(string apiKey) {
     try {
       string? dir = Path.GetDirectoryName(_authFilePath);
@@ -247,6 +256,9 @@ public sealed class Ts6Client : ITs6Client {
     }
   }
 
+  /// <summary>
+  /// Deletes the cached TS6 auth file from disk if it exists.
+  /// </summary>
   internal void DeleteApiKeyFile() {
     try {
       if (File.Exists(_authFilePath)) {

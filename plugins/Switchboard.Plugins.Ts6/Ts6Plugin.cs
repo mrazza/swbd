@@ -42,6 +42,10 @@ public sealed class Ts6Plugin : IHotkeyPlugin {
           TimeProvider.System) {
   }
 
+  /// <summary>
+  /// Initializes a new instance of <see cref="Ts6Plugin"/> with a custom client factory and time
+  /// provider.
+  /// </summary>
   internal Ts6Plugin(
       Func<Ts6Config, string, ILogger, ITs6Client> clientFactory,
       TimeProvider? timeProvider = null) {

@@ -87,6 +87,9 @@ public sealed class Ts6Config {
     };
   }
 
+  /// <summary>
+  /// Resolves the default application name from assembly title or product metadata.
+  /// </summary>
   internal static string ResolveAssemblyTitle(
       AssemblyTitleAttribute? titleAttribute,
       AssemblyProductAttribute? productAttribute) {
@@ -99,6 +102,10 @@ public sealed class Ts6Config {
     return !string.IsNullOrWhiteSpace(product) ? product : "Switchboard TS6 Plugin";
   }
 
+  /// <summary>
+  /// Resolves the default application version from assembly informational or binary version
+  /// metadata.
+  /// </summary>
   internal static string ResolveAssemblyVersion(
       AssemblyInformationalVersionAttribute? informationalAttribute,
       Version? assemblyVersion) {
@@ -113,6 +120,9 @@ public sealed class Ts6Config {
     return assemblyVersion?.ToString(3) ?? "0.1.0";
   }
 
+  /// <summary>
+  /// Resolves the default application description from assembly metadata.
+  /// </summary>
   internal static string ResolveAssemblyDescription(
       AssemblyDescriptionAttribute? descriptionAttribute) {
     string? description = descriptionAttribute?.Description;
