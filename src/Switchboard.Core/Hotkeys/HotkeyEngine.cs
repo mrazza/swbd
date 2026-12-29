@@ -90,7 +90,7 @@ public sealed class HotkeyEngine {
       if (_activeHoldBindings.Count > 0) {
         pending = new List<DispatchedAction>(_activeHoldBindings.Count);
         foreach (KeyValuePair<(string DeviceId, KeyCode Key, string BindingId), CompiledBinding>
-                     entry in _activeHoldBindings) {
+            entry in _activeHoldBindings) {
           CompiledBinding binding = entry.Value;
           pending.Add(new DispatchedAction(
               binding.Config.Plugin,
@@ -257,7 +257,7 @@ public sealed class HotkeyEngine {
     List<(string DeviceId, KeyCode Key, string BindingId)>? keysToRemove = null;
 
     foreach (KeyValuePair<(string DeviceId, KeyCode Key, string BindingId), CompiledBinding> entry
-                 in activeMap) {
+        in activeMap) {
       if (entry.Key.Key == ev.Key &&
           string.Equals(entry.Key.DeviceId, ev.DeviceId, StringComparison.Ordinal)) {
         keysToRemove ??= [];
@@ -301,7 +301,7 @@ public sealed class HotkeyEngine {
     }
 
     return ev.DeviceId.Equals(filter, StringComparison.OrdinalIgnoreCase) ||
-           ev.DeviceName.Contains(filter, StringComparison.OrdinalIgnoreCase);
+        ev.DeviceName.Contains(filter, StringComparison.OrdinalIgnoreCase);
   }
 
   private static bool IsModifierKey(KeyCode key) => KeyToModifierMask(key) != ModifierMask.None;

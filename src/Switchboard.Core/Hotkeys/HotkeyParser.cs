@@ -151,26 +151,26 @@ public static class HotkeyParser {
   private static Dictionary<string, KeyCode> CreateKeyAliasMap() {
     Dictionary<string, KeyCode> map = new(StringComparer.OrdinalIgnoreCase);
 
-    // Letters
+    // Letters.
     for (char c = 'A'; c <= 'Z'; c++) {
       KeyCode letterKey = Enum.Parse<KeyCode>(c.ToString());
       map[$"KEY_{c}"] = letterKey;
     }
 
-    // Digits
+    // Digits.
     for (int d = 0; d <= 9; d++) {
       KeyCode digitKey = Enum.Parse<KeyCode>($"D{d}");
       map[d.ToString(CultureInfo.InvariantCulture)] = digitKey;
       map[$"KEY_{d}"] = digitKey;
     }
 
-    // Function keys
+    // Function keys.
     for (int f = 1; f <= 24; f++) {
       KeyCode fnKey = Enum.Parse<KeyCode>($"F{f}");
       map[$"KEY_F{f}"] = fnKey;
     }
 
-    // Specific modifiers
+    // Specific modifiers.
     map["lctrl"] = KeyCode.LeftCtrl;
     map["key_leftctrl"] = KeyCode.LeftCtrl;
     map["rctrl"] = KeyCode.RightCtrl;
@@ -197,7 +197,7 @@ public static class HotkeyParser {
     map["rightsuper"] = KeyCode.RightMeta;
     map["key_rightmeta"] = KeyCode.RightMeta;
 
-    // Navigation & control
+    // Navigation & control.
     map["esc"] = KeyCode.Escape;
     map["key_esc"] = KeyCode.Escape;
     map["key_tab"] = KeyCode.Tab;
@@ -237,7 +237,7 @@ public static class HotkeyParser {
     map["contextmenu"] = KeyCode.Menu;
     map["key_menu"] = KeyCode.Menu;
 
-    // Punctuation
+    // Punctuation.
     map["backquote"] = KeyCode.Grave;
     map["tilde"] = KeyCode.Grave;
     map["backtick"] = KeyCode.Grave;
@@ -268,7 +268,7 @@ public static class HotkeyParser {
     map["/"] = KeyCode.Slash;
     map["key_slash"] = KeyCode.Slash;
 
-    // Numpad
+    // Numpad.
     map["key_numlock"] = KeyCode.NumLock;
     for (int d = 0; d <= 9; d++) {
       KeyCode npKey = Enum.Parse<KeyCode>($"Numpad{d}");
@@ -289,7 +289,7 @@ public static class HotkeyParser {
     map["kpdecimal"] = KeyCode.NumpadDecimal;
     map["key_kpdot"] = KeyCode.NumpadDecimal;
 
-    // Media / Audio
+    // Media / Audio.
     map["key_mute"] = KeyCode.Mute;
     map["voldown"] = KeyCode.VolumeDown;
     map["key_volumedown"] = KeyCode.VolumeDown;
@@ -305,7 +305,7 @@ public static class HotkeyParser {
     map["key_previoussong"] = KeyCode.MediaPrevious;
     map["key_micmute"] = KeyCode.MicMute;
 
-    // Mouse buttons
+    // Mouse buttons.
     map["mouse1"] = KeyCode.MouseLeft;
     map["lmb"] = KeyCode.MouseLeft;
     map["btn_left"] = KeyCode.MouseLeft;

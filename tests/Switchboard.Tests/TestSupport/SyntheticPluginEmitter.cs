@@ -1,58 +1,10 @@
-using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Emit;
-using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using System.Text.Json;
-using System.Threading.Channels;
-using Microsoft.Extensions.Logging;
 using Switchboard.Abstractions;
-using Switchboard.Core.Config;
-using Switchboard.Core.Plugins;
-using Switchboard.Daemon;
 
 namespace Switchboard.Tests;
-
-internal sealed class CoreSeamScope : IDisposable {
-  private readonly Func<string, string?> _origGetEnv = XdgPaths._getEnvironmentVariable;
-  private readonly Func<string> _origGetUserProfile = XdgPaths._getUserProfileDirectory;
-  private readonly Func<string, string[]> _origGetDirectories = PluginManager._getDirectories;
-  private readonly Func<string, string, SearchOption, string[]> _origGetFiles =
-      PluginManager._getFiles;
-  private readonly TextWriter _origOut = Program._output;
-  private readonly TextWriter _origErr = Program._error;
-  private readonly Func<ILoggerFactory, string, IInputProvider> _origCreateInputProvider =
-      Program._createInputProvider;
-  private readonly Func<PosixSignal, Action<PosixSignalContext>, IDisposable>
-      _origCreatePosixSignalRegistration = Program._createPosixSignalRegistration;
-  private readonly Func<LogLevel, ILoggerFactory> _origCreateLoggerFactory =
-      Program._createLoggerFactory;
-
-  public void Dispose() {
-    XdgPaths._getEnvironmentVariable = _origGetEnv;
-    XdgPaths._getUserProfileDirectory = _origGetUserProfile;
-    PluginManager._getDirectories = _origGetDirectories;
-    PluginManager._getFiles = _origGetFiles;
-    Program._output = _origOut;
-    Program._error = _origErr;
-    Program._createInputProvider = _origCreateInputProvider;
-    Program._createPosixSignalRegistration = _origCreatePosixSignalRegistration;
-    Program._createLoggerFactory = _origCreateLoggerFactory;
-  }
-}
-
-internal sealed class SyntheticPluginOptions {
-  public string PluginId { get; init; } = "synthetic";
-  public string? PluginName { get; init; }
-  public string? RecordFilePath { get; init; }
-  public bool ThrowOnCtor { get; init; }
-  public bool ThrowOnInit { get; init; }
-  public bool ThrowOperationCanceledOnInit { get; init; }
-  public bool WaitForCancellationOnInit { get; init; }
-  public bool ThrowOnExecute { get; init; }
-  public int ExecuteDelayMs { get; init; }
-  public bool ThrowOnDispose { get; init; }
-  public bool IncludeNonPluginTypes { get; init; }
-}
 
 internal static class SyntheticPluginEmitter {
   public static string EmitPluginDll(
@@ -108,9 +60,7 @@ internal static class SyntheticPluginEmitter {
     // Load the temporary dependency into a collectible context only long enough to reference
     // its type while emitting, then unload and delete it so GetExportedTypes throws
     // ReflectionTypeLoadException with a null entry alongside our valid plugin type.
-    var tempCtx = new System.Runtime.Loader.AssemblyLoadContext(
-        "temp-missing-ref",
-        isCollectible: true);
+    var tempCtx = new AssemblyLoadContext("temp-missing-ref", isCollectible: true);
     try {
       Assembly depAsm = tempCtx.LoadFromAssemblyPath(missingDepAssemblyPath);
       Type depBaseType = depAsm.GetType("MissingBase")!;
@@ -219,13 +169,39 @@ internal static class SyntheticPluginEmitter {
         options.PluginName ?? $"Synthetic {options.PluginId}");
     DefineVersionPropertyGetter(tb);
 
-    // InitializeAsync
+    // InitializeAsync.
     MethodBuilder initMethod = tb.DefineMethod(
         nameof(IHotkeyPlugin.InitializeAsync),
         MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final,
         typeof(Task),
         [typeof(PluginContext), typeof(JsonElement?), typeof(CancellationToken)]);
     ILGenerator initIl = initMethod.GetILGenerator();
+    if (options.InitSignalFilePath is not null) {
+      initIl.Emit(OpCodes.Ldstr, options.InitSignalFilePath);
+      initIl.Emit(OpCodes.Ldstr, "entered");
+      initIl.Emit(
+          OpCodes.Call,
+          typeof(File).GetMethod(nameof(File.WriteAllText), [typeof(string), typeof(string)])!);
+    }
+
+    if (options.InitGateFilePath is not null) {
+      Label loopStart = initIl.DefineLabel();
+      Label loopEnd = initIl.DefineLabel();
+      initIl.MarkLabel(loopStart);
+      initIl.Emit(OpCodes.Ldarga_S, (byte)3);
+      initIl.Emit(
+          OpCodes.Call,
+          typeof(CancellationToken).GetMethod(
+              nameof(CancellationToken.ThrowIfCancellationRequested))!);
+      initIl.Emit(OpCodes.Ldstr, options.InitGateFilePath);
+      initIl.Emit(OpCodes.Call, typeof(File).GetMethod(nameof(File.Exists), [typeof(string)])!);
+      initIl.Emit(OpCodes.Brtrue, loopEnd);
+      initIl.Emit(OpCodes.Ldc_I4, 10);
+      initIl.Emit(OpCodes.Call, typeof(Thread).GetMethod(nameof(Thread.Sleep), [typeof(int)])!);
+      initIl.Emit(OpCodes.Br, loopStart);
+      initIl.MarkLabel(loopEnd);
+    }
+
     if (options.WaitForCancellationOnInit) {
       initIl.Emit(OpCodes.Ldc_I4, -1);
       initIl.Emit(OpCodes.Ldarg_3);
@@ -252,7 +228,7 @@ internal static class SyntheticPluginEmitter {
       initIl.Emit(OpCodes.Ret);
     }
 
-    // ExecuteAsync
+    // ExecuteAsync.
     MethodBuilder execMethod = tb.DefineMethod(
         nameof(IHotkeyPlugin.ExecuteAsync),
         MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final,
@@ -260,7 +236,14 @@ internal static class SyntheticPluginEmitter {
         [typeof(ActionInvocation), typeof(CancellationToken)]);
     ILGenerator execIl = execMethod.GetILGenerator();
     if (options.RecordFilePath is not null) {
-      // File.AppendAllText(path, string.Concat(BindingId, ":", Action, ":", Phase.ToString(), "\n"))
+      // Append "<BindingId>:<Action>:<Phase>\n" to the record file.
+      MethodInfo bindingIdGetter =
+          typeof(ActionInvocation).GetProperty(nameof(ActionInvocation.BindingId))!.GetGetMethod()!;
+      MethodInfo actionGetter =
+          typeof(ActionInvocation).GetProperty(nameof(ActionInvocation.Action))!.GetGetMethod()!;
+      MethodInfo phaseGetter =
+          typeof(ActionInvocation).GetProperty(nameof(ActionInvocation.Phase))!.GetGetMethod()!;
+
       execIl.Emit(OpCodes.Ldstr, options.RecordFilePath);
       execIl.Emit(OpCodes.Ldc_I4_6);
       execIl.Emit(OpCodes.Newarr, typeof(string));
@@ -268,9 +251,7 @@ internal static class SyntheticPluginEmitter {
       execIl.Emit(OpCodes.Dup);
       execIl.Emit(OpCodes.Ldc_I4_0);
       execIl.Emit(OpCodes.Ldarg_1);
-      execIl.Emit(
-          OpCodes.Callvirt,
-          typeof(ActionInvocation).GetProperty(nameof(ActionInvocation.BindingId))!.GetGetMethod()!);
+      execIl.Emit(OpCodes.Callvirt, bindingIdGetter);
       execIl.Emit(OpCodes.Stelem_Ref);
 
       execIl.Emit(OpCodes.Dup);
@@ -281,9 +262,7 @@ internal static class SyntheticPluginEmitter {
       execIl.Emit(OpCodes.Dup);
       execIl.Emit(OpCodes.Ldc_I4_2);
       execIl.Emit(OpCodes.Ldarg_1);
-      execIl.Emit(
-          OpCodes.Callvirt,
-          typeof(ActionInvocation).GetProperty(nameof(ActionInvocation.Action))!.GetGetMethod()!);
+      execIl.Emit(OpCodes.Callvirt, actionGetter);
       execIl.Emit(OpCodes.Stelem_Ref);
 
       execIl.Emit(OpCodes.Dup);
@@ -294,9 +273,7 @@ internal static class SyntheticPluginEmitter {
       execIl.Emit(OpCodes.Dup);
       execIl.Emit(OpCodes.Ldc_I4_4);
       execIl.Emit(OpCodes.Ldarg_1);
-      execIl.Emit(
-          OpCodes.Callvirt,
-          typeof(ActionInvocation).GetProperty(nameof(ActionInvocation.Phase))!.GetGetMethod()!);
+      execIl.Emit(OpCodes.Callvirt, phaseGetter);
       execIl.Emit(OpCodes.Box, typeof(TriggerPhase));
       execIl.Emit(OpCodes.Callvirt, typeof(object).GetMethod(nameof(object.ToString))!);
       execIl.Emit(OpCodes.Stelem_Ref);
@@ -331,7 +308,7 @@ internal static class SyntheticPluginEmitter {
       execIl.Emit(OpCodes.Ret);
     }
 
-    // DisposeAsync
+    // DisposeAsync.
     MethodBuilder disposeMethod = tb.DefineMethod(
         nameof(IAsyncDisposable.DisposeAsync),
         MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final,
@@ -428,69 +405,5 @@ internal static class SyntheticPluginEmitter {
         typeof(Version).GetConstructor([typeof(int), typeof(int), typeof(int)])!);
     il.Emit(OpCodes.Ret);
     prop.SetGetMethod(getter);
-  }
-}
-
-internal sealed class HermeticInputProvider : IInputProvider {
-  public sealed record RecordedSession(IReadOnlyList<SwallowRule> SwallowRules);
-
-  private readonly Channel<(InputEvent Event, TaskCompletionSource<bool> Handled)> _events =
-      Channel.CreateUnbounded<(InputEvent, TaskCompletionSource<bool>)>();
-  private readonly ConcurrentQueue<RecordedSession> _sessions = new();
-  private readonly SemaphoreSlim _sessionSignal = new(0);
-
-  public IReadOnlyList<InputDeviceInfo> Devices { get; set; } = [];
-  public Func<IReadOnlyList<SwallowRule>, InputEventHandler, CancellationToken, Task>?
-      CustomRunAsync { get; set; }
-  public List<RecordedSession> RecordedSessions => [.. _sessions];
-  public int SessionCount => _sessions.Count;
-
-  public IReadOnlyList<InputDeviceInfo> EnumerateDevices() => Devices;
-
-  public async Task RunAsync(
-      IReadOnlyList<SwallowRule> swallowRules,
-      InputEventHandler onEvent,
-      CancellationToken cancellationToken) {
-    _sessions.Enqueue(new RecordedSession([.. swallowRules]));
-    _sessionSignal.Release();
-
-    if (CustomRunAsync is not null) {
-      await CustomRunAsync(swallowRules, onEvent, cancellationToken).ConfigureAwait(false);
-      return;
-    }
-
-    while (!cancellationToken.IsCancellationRequested) {
-      (InputEvent ev, TaskCompletionSource<bool> handled) =
-          await _events.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-      bool swallowed = onEvent(in ev);
-      handled.TrySetResult(swallowed);
-    }
-  }
-
-  public async Task WaitForSessionCountAsync(int expectedCount, TimeSpan timeout) {
-    DateTime deadline = DateTime.UtcNow + timeout;
-    while (_sessions.Count < expectedCount) {
-      TimeSpan remaining = deadline - DateTime.UtcNow;
-      if (remaining <= TimeSpan.Zero || !await _sessionSignal.WaitAsync(remaining)) {
-        break;
-      }
-    }
-
-    Assert.True(
-        _sessions.Count >= expectedCount,
-        $"Expected at least {expectedCount} sessions, got {_sessions.Count}.");
-  }
-
-  public async Task<bool> PushEventAndWaitHandledAsync(InputEvent ev, TimeSpan timeout) {
-    var handled = new TaskCompletionSource<bool>(
-        TaskCreationOptions.RunContinuationsAsynchronously);
-    await _events.Writer.WriteAsync((ev, handled)).ConfigureAwait(false);
-    return await handled.Task.WaitAsync(timeout).ConfigureAwait(false);
-  }
-
-  public ValueTask DisposeAsync() {
-    _events.Writer.TryComplete();
-    _sessionSignal.Dispose();
-    return ValueTask.CompletedTask;
   }
 }
