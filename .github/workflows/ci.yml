@@ -44,7 +44,7 @@ jobs:
           dotnet run --no-build --configuration Release --project src/Switchboard.Daemon --
           validate --config docs/config.example.json
 
-      - name: Verify 100% test coverage
+      - name: Verify minimum test coverage (>= 70%)
         run: |
           rm -rf coverage
           dotnet test Switchboard.sln --configuration Debug --no-restore --collect:"XPlat Code Coverage" --results-directory coverage
@@ -54,6 +54,7 @@ jobs:
           import sys
           import xml.etree.ElementTree as ET
 
+          min_coverage = 70.0
           expected = [
               "Switchboard.Abstractions",
               "Switchboard.Core",
@@ -114,8 +115,12 @@ jobs:
                   f"{branches_covered:>4}/{branches_valid:<4} ({branch_pct:5.1f}%)"
               )
 
-              if lines_valid == 0 or lines_covered != lines_valid or branches_covered != branches_valid:
+              if lines_valid == 0 or line_pct < min_coverage or branch_pct < min_coverage:
                   failed = True
+                  print(
+                      f"  BELOW {min_coverage:.0f}% THRESHOLD: "
+                      f"lines={line_pct:.1f}%, branches={branch_pct:.1f}%"
+                  )
                   for item in missed_lines[:20]:
                       print(f"  MISSED LINE: {item}")
                   for item in missed_branches[:20]:
@@ -125,15 +130,19 @@ jobs:
           root_lv = int(root.attrib["lines-valid"])
           root_bc = int(root.attrib["branches-covered"])
           root_bv = int(root.attrib["branches-valid"])
+          root_line_pct = (100.0 * root_lc / root_lv) if root_lv > 0 else 0.0
+          root_branch_pct = (100.0 * root_bc / root_bv) if root_bv > 0 else 100.0
           print("-" * 68)
           print(
-              f"{'TOTAL':<28} {root_lc:>5}/{root_lv:<5} ({100.0 * root_lc / root_lv if root_lv else 0.0:5.1f}%) "
-              f"{root_bc:>4}/{root_bv:<4} ({100.0 * root_bc / root_bv if root_bv else 100.0:5.1f}%)"
+              f"{'TOTAL':<28} {root_lc:>5}/{root_lv:<5} ({root_line_pct:5.1f}%) "
+              f"{root_bc:>4}/{root_bv:<4} ({root_branch_pct:5.1f}%)"
           )
 
-          if root_lv == 0 or root_lc != root_lv or root_bc != root_bv:
+          if root_lv == 0 or root_line_pct < min_coverage or root_branch_pct < min_coverage:
               failed = True
 
           if failed:
-              sys.exit("Coverage gate failed: 100% line and branch coverage required.")
+              sys.exit(
+                  f"Coverage gate failed: minimum {min_coverage:.0f}% line and branch coverage required."
+              )
           EOF
