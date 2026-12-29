@@ -147,7 +147,7 @@ If `/dev/uinput` is unavailable or inaccessible, Switchboard logs a warning and 
 
 | Command | Description |
 | --- | --- |
-| `swbd` / `swbd run [--config <path>] [--log-level debug\|info\|warn\|error]` | Start the Switchboard daemon (default command). |
+| `swbd run [--config <path>] [--log-level debug\|info\|warn\|error]` | Start the Switchboard daemon. |
 | `swbd inspect [--device <filter>]` | Monitor input devices passively and print live `KeyCode` and Linux `evdev` key/button names. |
 | `swbd devices` | List discovered `/dev/input/event*` devices, paths, and keyboard/mouse capabilities. |
 | `swbd validate [--config <path>]` | Parse the configuration, discover plugins, validate bindings, and exit `0` if valid or `1` on error. |
