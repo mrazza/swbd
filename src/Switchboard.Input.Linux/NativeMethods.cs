@@ -189,22 +189,12 @@ internal static unsafe partial class NativeMethods {
   public static partial int EpollCreate1(int flags);
 
   [LibraryImport("libc", EntryPoint = "epoll_ctl", SetLastError = true)]
-  public static partial int EpollCtlX64(int epfd, int op, int fd, EpollEventX64* ev);
-
-  [LibraryImport("libc", EntryPoint = "epoll_ctl", SetLastError = true)]
-  public static partial int EpollCtlArm64(int epfd, int op, int fd, EpollEventArm64* ev);
+  public static partial int EpollCtlRaw(int epfd, int op, int fd, void* ev);
 
   [LibraryImport("libc", EntryPoint = "epoll_wait", SetLastError = true)]
-  public static partial int EpollWaitX64(
+  public static partial int EpollWaitRaw(
       int epfd,
-      EpollEventX64* events,
-      int maxevents,
-      int timeout);
-
-  [LibraryImport("libc", EntryPoint = "epoll_wait", SetLastError = true)]
-  public static partial int EpollWaitArm64(
-      int epfd,
-      EpollEventArm64* events,
+      void* events,
       int maxevents,
       int timeout);
 
@@ -221,30 +211,64 @@ internal static unsafe partial class NativeMethods {
   [LibraryImport("libc", EntryPoint = "eventfd", SetLastError = true)]
   public static partial int EventFd(uint initval, int flags);
 
-  public static int EpollCtl(int epfd, int op, int fd, uint events, ulong data) {
-    if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64) {
+  public delegate int EpollCtlRawDelegate(int epfd, int op, int fd, nint ev);
+
+  public delegate int EpollWaitRawDelegate(int epfd, nint events, int maxevents, int timeout);
+
+  public static int EpollCtl(int epfd, int op, int fd, uint events, ulong data) =>
+      EpollCtl(
+          epfd,
+          op,
+          fd,
+          events,
+          data,
+          RuntimeInformation.ProcessArchitecture,
+          static (e, o, f, p) => EpollCtlRaw(e, o, f, (void*)p));
+
+  public static int EpollCtl(
+      int epfd,
+      int op,
+      int fd,
+      uint events,
+      ulong data,
+      Architecture architecture,
+      EpollCtlRawDelegate epollCtlRaw) {
+    if (architecture == Architecture.Arm64) {
       EpollEventArm64 ev = new() {
         Events = events,
         Data = data,
       };
-      return EpollCtlArm64(epfd, op, fd, op == EpollCtlDel ? null : &ev);
+      return epollCtlRaw(epfd, op, fd, op == EpollCtlDel ? 0 : (nint)(&ev));
     }
 
     EpollEventX64 evX64 = new() {
       Events = events,
       Data = data,
     };
-    return EpollCtlX64(epfd, op, fd, op == EpollCtlDel ? null : &evX64);
+    return epollCtlRaw(epfd, op, fd, op == EpollCtlDel ? 0 : (nint)(&evX64));
   }
 
-  public static int EpollWait(int epfd, Span<EpollEventItem> results, int timeout) {
+  public static int EpollWait(int epfd, Span<EpollEventItem> results, int timeout) =>
+      EpollWait(
+          epfd,
+          results,
+          timeout,
+          RuntimeInformation.ProcessArchitecture,
+          static (e, p, m, t) => EpollWaitRaw(e, (void*)p, m, t));
+
+  public static int EpollWait(
+      int epfd,
+      Span<EpollEventItem> results,
+      int timeout,
+      Architecture architecture,
+      EpollWaitRawDelegate epollWaitRaw) {
     if (results.IsEmpty) {
       return 0;
     }
 
-    if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64) {
+    if (architecture == Architecture.Arm64) {
       EpollEventArm64* nativeEvents = stackalloc EpollEventArm64[results.Length];
-      int count = EpollWaitArm64(epfd, nativeEvents, results.Length, timeout);
+      int count = epollWaitRaw(epfd, (nint)nativeEvents, results.Length, timeout);
       for (int i = 0; i < count; i++) {
         results[i] = new EpollEventItem(nativeEvents[i].Events, nativeEvents[i].Data);
       }
@@ -253,7 +277,7 @@ internal static unsafe partial class NativeMethods {
     }
 
     EpollEventX64* nativeX64Events = stackalloc EpollEventX64[results.Length];
-    int x64Count = EpollWaitX64(epfd, nativeX64Events, results.Length, timeout);
+    int x64Count = epollWaitRaw(epfd, (nint)nativeX64Events, results.Length, timeout);
     for (int i = 0; i < x64Count; i++) {
       results[i] = new EpollEventItem(nativeX64Events[i].Events, nativeX64Events[i].Data);
     }

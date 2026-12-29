@@ -46,7 +46,7 @@ public static class EvdevKeyMap {
   /// </summary>
   public static bool TryToEvdevCode(KeyCode key, out ushort evdevCode) {
     int index = (int)key;
-    if ((uint)index < (uint)_keyCodeToEvdev.Length && key != KeyCode.None) {
+    if ((uint)index < (uint)_keyCodeToEvdev.Length) {
       ushort mapped = _keyCodeToEvdev[index];
       if (mapped != 0) {
         evdevCode = mapped;

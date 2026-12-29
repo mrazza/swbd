@@ -12,18 +12,32 @@ namespace Switchboard.Input.Linux;
 /// Linux <c>evdev</c> input provider using a single <c>epoll_wait</c> loop, <c>inotify</c>
 /// hotplugging, and optional <c>EVIOCGRAB</c> + <c>/dev/uinput</c> mirroring.
 /// </summary>
-public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
-  private const string _inputDirectory = "/dev/input";
+public sealed class LinuxEvdevInputProvider : IInputProvider {
+  private const string _defaultInputDirectory = "/dev/input";
   private const ulong _wakeEventToken = ulong.MaxValue;
   private const ulong _inotifyEventToken = ulong.MaxValue - 1;
 
   private readonly ILogger _logger;
+  private readonly ILinuxSyscalls _syscalls;
+  private readonly string _inputDirectory;
+  private readonly string _sysfsInputRoot;
 
   /// <summary>
   /// Initializes a new <see cref="LinuxEvdevInputProvider"/> with an optional logger.
   /// </summary>
-  public LinuxEvdevInputProvider(ILogger? logger = null) {
+  public LinuxEvdevInputProvider(ILogger? logger = null)
+      : this(logger, LinuxSyscalls.Instance, _defaultInputDirectory, EvdevDevice.DefaultSysfsInputRoot) {
+  }
+
+  internal LinuxEvdevInputProvider(
+      ILogger? logger,
+      ILinuxSyscalls syscalls,
+      string inputDirectory,
+      string sysfsInputRoot) {
     _logger = logger ?? NullLogger.Instance;
+    _syscalls = syscalls;
+    _inputDirectory = inputDirectory;
+    _sysfsInputRoot = sysfsInputRoot;
   }
 
   /// <inheritdoc />
@@ -33,7 +47,7 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
     int permissionDeniedCount = 0;
 
     foreach (string path in GetSortedEventDevicePaths()) {
-      using var device = EvdevDevice.TryOpen(path, _logger, out bool permissionDenied);
+      using var device = EvdevDevice.TryOpen(path, _logger, out bool permissionDenied, _syscalls);
       if (device is not null) {
         devices.Add(device.ToDeviceInfo());
         accessibleCount++;
@@ -41,7 +55,10 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
       }
 
       if (permissionDenied) {
-        InputDeviceInfo? inaccessible = EvdevDevice.TryReadInaccessibleInfo(path);
+        InputDeviceInfo? inaccessible = EvdevDevice.TryReadInaccessibleInfo(
+            path,
+            _sysfsInputRoot,
+            syscalls: _syscalls);
         if (inaccessible is not null) {
           devices.Add(inaccessible);
           permissionDeniedCount++;
@@ -76,9 +93,9 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
       IReadOnlyList<SwallowRule> swallowRules,
       InputEventHandler onEvent,
       CancellationToken cancellationToken) {
-    int epfd = NativeMethods.EpollCreate1(NativeMethods.EpollCloExec);
+    int epfd = _syscalls.EpollCreate1(NativeMethods.EpollCloExec);
     if (epfd < 0) {
-      throw new Win32Exception(Marshal.GetLastPInvokeError(), "epoll_create1 failed.");
+      throw new Win32Exception(_syscalls.GetLastError(), "epoll_create1 failed.");
     }
 
     int inotifyFd = -1;
@@ -88,51 +105,51 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
     Dictionary<string, EvdevDevice> devicesByPath = new(StringComparer.Ordinal);
 
     try {
-      wakeFd = NativeMethods.EventFd(
+      wakeFd = _syscalls.EventFd(
           0,
           NativeMethods.EfdNonBlock | NativeMethods.EfdCloExec);
       if (wakeFd < 0) {
-        throw new Win32Exception(Marshal.GetLastPInvokeError(), "eventfd failed.");
+        throw new Win32Exception(_syscalls.GetLastError(), "eventfd failed.");
       }
 
-      if (NativeMethods.EpollCtl(
+      if (_syscalls.EpollCtl(
               epfd,
               NativeMethods.EpollCtlAdd,
               wakeFd,
               NativeMethods.EpollIn,
               _wakeEventToken) < 0) {
         throw new Win32Exception(
-            Marshal.GetLastPInvokeError(),
+            _syscalls.GetLastError(),
             "epoll_ctl(ADD, eventfd) failed.");
       }
 
       cancelRegistration = cancellationToken.Register(() => SignalWake(wakeFd));
 
-      inotifyFd = NativeMethods.InotifyInit1(
+      inotifyFd = _syscalls.InotifyInit1(
           NativeMethods.InNonBlock | NativeMethods.InCloExec);
       if (inotifyFd >= 0) {
-        int wd = NativeMethods.InotifyAddWatch(
+        int wd = _syscalls.InotifyAddWatch(
             inotifyFd,
             _inputDirectory,
             NativeMethods.InCreate | NativeMethods.InAttrib | NativeMethods.InDelete);
         if (wd >= 0) {
-          if (NativeMethods.EpollCtl(
+          if (_syscalls.EpollCtl(
                   epfd,
                   NativeMethods.EpollCtlAdd,
                   inotifyFd,
                   NativeMethods.EpollIn,
                   _inotifyEventToken) < 0) {
-            Log.EpollAddInotifyFailed(_logger, Marshal.GetLastPInvokeError());
-            NativeMethods.Close(inotifyFd);
+            Log.EpollAddInotifyFailed(_logger, _syscalls.GetLastError());
+            _syscalls.Close(inotifyFd);
             inotifyFd = -1;
           }
         } else {
-          Log.InotifyAddWatchFailed(_logger, _inputDirectory, Marshal.GetLastPInvokeError());
-          NativeMethods.Close(inotifyFd);
+          Log.InotifyAddWatchFailed(_logger, _inputDirectory, _syscalls.GetLastError());
+          _syscalls.Close(inotifyFd);
           inotifyFd = -1;
         }
       } else {
-        Log.InotifyInitFailed(_logger, Marshal.GetLastPInvokeError());
+        Log.InotifyInitFailed(_logger, _syscalls.GetLastError());
       }
 
       int permissionDeniedCount = 0;
@@ -147,7 +164,9 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
           continue;
         }
 
-        if (permissionDenied && EvdevDevice.TryReadInaccessibleInfo(path) is not null) {
+        if (permissionDenied &&
+            EvdevDevice.TryReadInaccessibleInfo(path, _sysfsInputRoot, syscalls: _syscalls)
+                is not null) {
           permissionDeniedCount++;
         }
       }
@@ -156,9 +175,9 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
 
       Span<NativeMethods.EpollEventItem> events = stackalloc NativeMethods.EpollEventItem[32];
       while (!cancellationToken.IsCancellationRequested) {
-        int ready = NativeMethods.EpollWait(epfd, events, -1);
+        int ready = _syscalls.EpollWait(epfd, events, -1);
         if (ready < 0) {
-          int errno = Marshal.GetLastPInvokeError();
+          int errno = _syscalls.GetLastError();
           if (errno == NativeMethods.ErrnoEintr) {
             continue;
           }
@@ -219,16 +238,14 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
       devicesByPath.Clear();
 
       if (inotifyFd >= 0) {
-        NativeMethods.Close(inotifyFd);
+        _syscalls.Close(inotifyFd);
       }
 
       if (wakeFd >= 0) {
-        NativeMethods.Close(wakeFd);
+        _syscalls.Close(wakeFd);
       }
 
-      if (epfd >= 0) {
-        NativeMethods.Close(epfd);
-      }
+      _syscalls.Close(epfd);
     }
   }
 
@@ -244,22 +261,22 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
       return true;
     }
 
-    var device = EvdevDevice.TryOpen(path, _logger, out permissionDenied);
+    var device = EvdevDevice.TryOpen(path, _logger, out permissionDenied, _syscalls);
     if (device is null) {
       return false;
     }
 
     if (UinputMirror.MatchesAnyRule(device, swallowRules)) {
-      device.Mirror = UinputMirror.TryCreate(device, _logger);
+      device.Mirror = UinputMirror.TryCreate(device, _logger, _syscalls);
     }
 
-    if (NativeMethods.EpollCtl(
+    if (_syscalls.EpollCtl(
             epfd,
             NativeMethods.EpollCtlAdd,
             device.Fd,
             NativeMethods.EpollIn | NativeMethods.EpollRdHup,
             (ulong)(uint)device.Fd) < 0) {
-      Log.EpollAddDeviceFailed(_logger, path, Marshal.GetLastPInvokeError());
+      Log.EpollAddDeviceFailed(_logger, path, _syscalls.GetLastError());
       device.Dispose();
       return false;
     }
@@ -278,16 +295,13 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
       Dictionary<string, EvdevDevice> devicesByPath,
       InputEventHandler onEvent) {
     Span<byte> buffer = stackalloc byte[4096];
-    int headerSize = sizeof(NativeMethods.InotifyEventHeader);
+    int headerSize = Marshal.SizeOf<NativeMethods.InotifyEventHeader>();
 
     while (true) {
-      nint bytesRead;
-      fixed (byte* pBuf = buffer) {
-        bytesRead = NativeMethods.Read(inotifyFd, pBuf, (nuint)buffer.Length);
-      }
+      nint bytesRead = _syscalls.Read(inotifyFd, buffer);
 
       if (bytesRead < 0) {
-        int errno = Marshal.GetLastPInvokeError();
+        int errno = _syscalls.GetLastError();
         if (errno == NativeMethods.ErrnoEintr) {
           continue;
         }
@@ -306,10 +320,8 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
       int offset = 0;
       int total = (int)bytesRead;
       while (offset + headerSize <= total) {
-        NativeMethods.InotifyEventHeader header;
-        fixed (byte* pEntry = &buffer[offset]) {
-          header = *(NativeMethods.InotifyEventHeader*)pEntry;
-        }
+        NativeMethods.InotifyEventHeader header =
+            MemoryMarshal.Read<NativeMethods.InotifyEventHeader>(buffer[offset..]);
 
         int nextOffset = offset + headerSize + (int)header.Len;
         if (nextOffset > total) {
@@ -322,7 +334,7 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
           int nameByteCount = nulIndex >= 0 ? nulIndex : nameSpan.Length;
           if (nameByteCount > 0) {
             string fileName = Encoding.UTF8.GetString(nameSpan[..nameByteCount]);
-            if (IsEventNodeName(fileName)) {
+            if (TryParseEventNodeNumber(fileName, out _)) {
               string fullPath = Path.Combine(_inputDirectory, fileName);
               if ((header.Mask & NativeMethods.InDelete) != 0) {
                 if (devicesByPath.TryGetValue(fullPath, out EvdevDevice? removed)) {
@@ -351,19 +363,16 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
     }
   }
 
-  private static bool ReadDeviceEvents(EvdevDevice device, InputEventHandler onEvent) {
+  private bool ReadDeviceEvents(EvdevDevice device, InputEventHandler onEvent) {
     Span<NativeMethods.InputEventNative> events = stackalloc NativeMethods.InputEventNative[64];
-    int eventSize = sizeof(NativeMethods.InputEventNative);
-    nuint maxBytes = (nuint)(events.Length * eventSize);
+    int eventSize = Marshal.SizeOf<NativeMethods.InputEventNative>();
+    Span<byte> eventBytes = MemoryMarshal.AsBytes(events);
 
     while (true) {
-      nint bytesRead;
-      fixed (NativeMethods.InputEventNative* pEvents = events) {
-        bytesRead = NativeMethods.Read(device.Fd, pEvents, maxBytes);
-      }
+      nint bytesRead = _syscalls.Read(device.Fd, eventBytes);
 
       if (bytesRead < 0) {
-        int errno = Marshal.GetLastPInvokeError();
+        int errno = _syscalls.GetLastError();
         if (errno == NativeMethods.ErrnoEintr) {
           continue;
         }
@@ -407,11 +416,8 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
       Dictionary<int, EvdevDevice> devicesByFd,
       Dictionary<string, EvdevDevice> devicesByPath,
       InputEventHandler onEvent) {
-    if (device.Fd >= 0) {
-      _ = NativeMethods.EpollCtl(epfd, NativeMethods.EpollCtlDel, device.Fd, 0, 0);
-      devicesByFd.Remove(device.Fd);
-    }
-
+    _ = _syscalls.EpollCtl(epfd, NativeMethods.EpollCtlDel, device.Fd, 0, 0);
+    devicesByFd.Remove(device.Fd);
     devicesByPath.Remove(device.Path);
 
     List<KeyCode> pressedKeys = device.DrainPressedKeys();
@@ -445,27 +451,28 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
     Log.SkippedPermissionDeniedDevices(_logger, permissionDeniedCount, accessibleCount);
   }
 
-  private static void SignalWake(int wakeFd) {
-    if (wakeFd < 0) {
-      return;
-    }
-
+  private void SignalWake(int wakeFd) {
     ulong value = 1;
-    _ = NativeMethods.Write(wakeFd, &value, sizeof(ulong));
+    _ = _syscalls.Write(wakeFd, MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref value, 1)));
   }
 
-  private static void DrainEventFd(int wakeFd) {
+  private void DrainEventFd(int wakeFd) {
     ulong value = 0;
-    while (NativeMethods.Read(wakeFd, &value, sizeof(ulong)) > 0) {
+    Span<byte> buffer = MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref value, 1));
+    while (_syscalls.Read(wakeFd, buffer) > 0) {
     }
   }
 
-  private static bool IsEventNodeName(string fileName) =>
-      fileName.StartsWith("event", StringComparison.Ordinal) &&
-      fileName.Length > 5 &&
-      int.TryParse(fileName.AsSpan(5), out _);
+  private static bool TryParseEventNodeNumber(string fileName, out int number) {
+    if (fileName.StartsWith("event", StringComparison.Ordinal) && fileName.Length > 5) {
+      return int.TryParse(fileName.AsSpan(5), out number);
+    }
 
-  private static List<string> GetSortedEventDevicePaths() {
+    number = 0;
+    return false;
+  }
+
+  private List<string> GetSortedEventDevicePaths() {
     if (!Directory.Exists(_inputDirectory)) {
       return [];
     }
@@ -473,7 +480,7 @@ public sealed unsafe class LinuxEvdevInputProvider : IInputProvider {
     List<(int Number, string Path)> entries = [];
     foreach (string path in Directory.EnumerateFiles(_inputDirectory, "event*")) {
       string name = Path.GetFileName(path);
-      if (IsEventNodeName(name) && int.TryParse(name.AsSpan(5), out int number)) {
+      if (TryParseEventNodeNumber(name, out int number)) {
         entries.Add((number, path));
       }
     }
